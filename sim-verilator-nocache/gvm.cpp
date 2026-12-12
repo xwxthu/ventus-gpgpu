@@ -165,24 +165,31 @@ uint32_t gvm_t::getInsnRd(uint32_t insn) {
 }
 
 void gvm_t::disasm(uint32_t insn, char* insn_name) {
-  std::vector<std::string> matched_names;
-  for (const auto& pattern : disasm_table) {
-    if ((insn & pattern.mask) == pattern.value) {
-      matched_names.push_back(pattern.name);
-    }
-  }
-  if (matched_names.empty()) {
-    strcpy(insn_name, " ");
+  // Hash all 32 bits. Tags prevent aliasing between different instructions
+  // or operand encodings. Never cache the result of an ambiguous decode.
+  const bool cache = gvm_coverage_t::disasmCacheEnabled();
+  auto& slot = disasm_cache[(insn * 0x9e3779b1u) >> 24];
+  if (cache && slot.name && slot.word == insn) {
+    if (coverage) ++coverage->disasm_hits;
+    std::strcpy(insn_name, slot.name);
     return;
   }
-  if (matched_names.size() > 1) {
-    logger->error("GVM INTERNAL error: multiple disasm matches for insn 0x{:08x}: {}"
-      , insn, fmt::join(matched_names, " "));
-    assert((finishCoverage("internal_assert"), false));
-  } else {
-    strcpy(insn_name, matched_names[0].c_str());
+  if (coverage) ++coverage->disasm_scans;
+  const char* name = nullptr;
+  for (const auto& pattern : disasm_table) {
+    if ((insn & pattern.mask) != pattern.value) continue;
+    if (name) {
+      logger->error("GVM INTERNAL error: multiple disasm matches for insn 0x{:08x}: {} {}",
+                    insn, name, pattern.name);
+      assert((finishCoverage("internal_assert"), false));
+      std::strcpy(insn_name, " ");
+      return;
+    }
+    name = pattern.name;
   }
-  return;
+  if (!name) name = " ";
+  if (cache) slot = {insn, name};
+  std::strcpy(insn_name, name);
 }
 
 //
@@ -257,6 +264,10 @@ void gvm_t::getDutWarpNew() {
     d.base_dispatch_id_set = 0;
     d.wg_slot_id_in_warp_sche = item.wg_slot_id_in_warp_sche;
     d.num_thread = item.num_thread_in_warp;
+    if (d.num_thread == 0 || d.num_thread > 32) {
+      setFatalMismatch("GVM requires a warp width in the range 1..32");
+      return;
+    }
 
     // check if the warp is already in the list
     bool found_sw = false;
@@ -1130,7 +1141,27 @@ int gvm_t::doSingleInsnCmp() {
               const auto& dut = cmp.dut_result.vreg_result;
               const auto& ref = cmp.ref_result.vreg_result;
               if (coverage)
-                coverage->vreg_active_lanes += std::count(dut.mask.begin(), dut.mask.end(), true);
+                coverage->vreg_active_lanes += std::count(dut.mask.begin(), dut.mask.begin() + warp.num_thread, true);
+              // CSR.scala asserts all physical mask bits, including padding
+              // lanes in short warps. Verify this independent RTL invariant
+              // before comparing logical lanes. Other opcodes keep bit-exact masks.
+              if (gvm_compare::is_coordinate_csr(insnIt->second.insn)) {
+                if (coverage) {
+                  ++coverage->coordinate_csrs;
+                  coverage->coordinate_padding += dut.mask.size() - warp.num_thread;
+                }
+                if (!std::all_of(dut.mask.begin(), dut.mask.end(), [](bool bit) { return bit; })) {
+                  if (coverage) ++coverage->coordinate_mask_errors;
+                  logger->error("GVM ERROR[VREG]: CSRRSV physical mask mismatch sw_wg={} sw_warp={} "
+                                "dispatch_id={} pc=0x{:08x} width={} mask={}",
+                                warp.software_wg_id, warp.software_warp_id, insnIt->second.dispatch_id,
+                                insnIt->second.pc, warp.num_thread, mask_to_string(dut.mask, dut.mask.size()));
+                  cmp.cmp_pass = -1;
+                  break;
+                }
+                std::fill(cmp.dut_result.vreg_result.mask.begin() + warp.num_thread,
+                          cmp.dut_result.vreg_result.mask.end(), false);
+              }
               if (std::none_of(dut.mask.begin(), dut.mask.end(), [](bool active) { return active; })
                   && (cmp.ref_result.insn_type == InsnType::DONT_CARE
                       || (cmp.ref_result.insn_type == InsnType::VREG && dut.mask == ref.mask))) {
@@ -1153,8 +1184,8 @@ int gvm_t::doSingleInsnCmp() {
                   "insn_type VREG, DUT reg_idx: {}, REF reg_idx: {}, DUT mask: {}, REF mask: {}",
                   warp.sm_id, warp.hardware_warp_id, warp.software_wg_id,
                   warp.software_warp_id, insnIt->second.dispatch_id, insnIt->second.pc, insnIt->second.insn,
-                  dut.reg_idx, ref.reg_idx, mask_to_string(dut.mask, warp.num_thread),
-                  mask_to_string(ref.mask, warp.num_thread)
+                  dut.reg_idx, ref.reg_idx, mask_to_string(dut.mask, dut.mask.size()),
+                  mask_to_string(ref.mask, ref.mask.size())
                 );
                 cmp.cmp_pass = -1;
               } else {

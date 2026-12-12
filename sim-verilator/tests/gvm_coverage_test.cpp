@@ -189,6 +189,42 @@ int main(int argc, char** argv) {
             assert(repairs[0].data.size() >= 2 && repairs[0].data[0] == 0x3f800001);
             assert(repairs[0].data[1] == 0x3f800000); // Masked lane must keep its REF value.
         }
+    } else if (scenario == "coords") {
+        uint32_t id = 0;
+        for (uint32_t csr = 0x80d; csr <= 0x813; ++csr) {
+            uint32_t word = (csr << 20) | 0x20f2;
+            dispatch(id, word);
+            vector_wb(id, word, 1);
+            auto& wb = g_vreg_wb_data.at({ 0, 0, id });
+            wb.wvd_mask.fill(true); // 32 physical lanes, 2 logical
+            wb.rd_data[11] = 0xfadeu;
+            if (id == 1) wb.wvd_mask[0] = false;
+            if (id == 2) wb.wvd_mask[31] = false;
+            if (id == 3) wb.rd_data[1] = 0xbadu;
+            if (id == 4) wb.reg_idx = 2;
+            Reply ref { word, VREG };
+            if (id == 5) ref.mask = 1;
+            replies.push_back(ref);
+            ++id;
+        }
+        dispatch(id, VADD);
+        vector_wb(id, VADD, 1);
+        g_vreg_wb_data.at({ 0, 0, id }).wvd_mask.fill(true); // no projection for VADD
+        replies.push_back({ VADD, VREG });
+        dispatch(++id, X0);
+        scalar(id, X0);
+        replies.push_back({ X0 });
+        tick();
+    } else if (scenario == "cache") {
+        constexpr uint32_t COLLISION = 0xb000093;
+        static_assert((COLLISION * 0x9e3779b1u >> 24) == (ADDI * 0x9e3779b1u >> 24));
+        uint32_t id = 0;
+        for (uint32_t word : {ADDI, ADDI, COLLISION, ADDI, COLLISION, COLLISION}) {
+            dispatch(id, word);
+            scalar(id++, word);
+            replies.push_back({ word, XREG });
+        }
+        tick();
     } else if (scenario == "policy") {
         constexpr uint32_t ANDI = 0x7093;
         uint32_t id = 0;

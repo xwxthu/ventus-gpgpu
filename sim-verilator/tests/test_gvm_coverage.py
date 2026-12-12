@@ -41,11 +41,12 @@ class CoverageTests(unittest.TestCase):
                 check=True,
             )
 
-    def run_case(self, backend, scenario, output, code=0, store=False, drain=False):
+    def run_case(self, backend, scenario, output, code=0, store=False, drain=False, cache=False):
         env = os.environ.copy()
         env.pop(ENV, None)
         env.pop("VENTUS_GVM_STORE", None)
         env.pop("VENTUS_GVM_DRAIN", None)
+        env["VENTUS_GVM_DISASM_CACHE"] = str(int(cache))
         if drain:
             env["VENTUS_GVM_DRAIN"] = "1"
         if store:
@@ -119,6 +120,22 @@ class CoverageTests(unittest.TestCase):
                                       pending=missing, discarded_pending=0, compared=3-2*missing, failed=bad)
                     self.assertEqual("DRAIN_PENDING" in proc.stderr, bool(missing))
                     self.run_case(backend, "drain_" + case, None, drain=True)
+
+    def test_coordinate_writes(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "coords")
+            self.check_counts(row, coordinate_csrs=7, coordinate_padding=210, coordinate_mask_errors=2,
+                              vreg_compared_lanes=6, vreg_failed_lanes=1)
+            self.check_counts(row["totals"], tracked=9, retired=9, passed=2, failed=6, skipped_x0=1)
+
+    def test_disasm_cache_collision(self):
+        for backend in BACKENDS:
+            for cache in (False, True):
+                path = self.work / f"{backend}-cache-{cache}.jsonl"
+                self.run_case(backend, "cache", path, cache=cache)
+                row = json.loads(path.read_text())
+                self.check_counts(row, disasm_cache=cache, disasm_hits=2*cache, disasm_scans=6-2*cache)
+                self.check_counts(row["totals"], tracked=6, retired=6, passed=6)
 
     def test_barrier(self):
         for backend in BACKENDS:

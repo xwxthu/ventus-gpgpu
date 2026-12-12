@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <unordered_map>
@@ -96,6 +97,12 @@ private:
   static const std::vector<care_insn_t> scalar_single_insn_cmp_care_insns;
   static const std::vector<care_insn_t> single_insn_cmp_care_insns;
   static const std::vector<care_insn_t> fp32_vreg_insns;
+  // Only constant names from disasm_table (and the unknown marker) are cached.
+  struct disasm_entry_t {
+    uint32_t word = 0;
+    const char* name = nullptr;
+  };
+  std::array<disasm_entry_t, 256> disasm_cache{};
   void disasm(uint32_t insn, char* insn_name);
   static const std::vector<care_insn_t> disasm_table;
   static const std::vector<care_insn_t> barrier_insns;

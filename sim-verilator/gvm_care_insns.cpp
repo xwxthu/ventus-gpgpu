@@ -72,6 +72,13 @@
   {0x0000707f, 0x00002003, "LW"                  },\
 
 #define VREG_INSNS \
+  {0xfff0707f, 0x80d02072, "CSRRSV_GLOBAL_X        " },\
+  {0xfff0707f, 0x80e02072, "CSRRSV_GLOBAL_Y        " },\
+  {0xfff0707f, 0x80f02072, "CSRRSV_GLOBAL_Z        " },\
+  {0xfff0707f, 0x81002072, "CSRRSV_GLOBAL_LINEAR   " },\
+  {0xfff0707f, 0x81102072, "CSRRSV_LOCAL_X         " },\
+  {0xfff0707f, 0x81202072, "CSRRSV_LOCAL_Y         " },\
+  {0xfff0707f, 0x81302072, "CSRRSV_LOCAL_Z         " },\
   {0xfe00707f, 0x40003057, "VADC_VIM_             "},\
   {0xfe00707f, 0x40000057, "VADC_VVM_             "},\
   {0xfe00707f, 0x40004057, "VADC_VXM_             "},\

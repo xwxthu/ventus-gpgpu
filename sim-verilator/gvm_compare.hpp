@@ -10,6 +10,12 @@ namespace gvm_compare {
 inline constexpr uint32_t mstatus_live = (1u << 3) | (1u << 7);
 inline constexpr uint32_t mstatus_fixed = 3u << 11;
 
+// Only seven Ventus coordinate CSRs drive the vector result port (CSR.scala).
+inline bool is_coordinate_csr(uint32_t insn) {
+    const auto addr = insn >> 20;
+    return (insn & 0x707fu) == 0x2072u && addr >= 0x80d && addr <= 0x813;
+}
+
 inline bool is_mstatus(uint32_t insn) {
     return (insn & 0xfff0007f) == 0x30000073 && (insn & 0x3000) != 0;
 }

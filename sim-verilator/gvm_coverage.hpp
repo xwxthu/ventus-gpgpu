@@ -53,6 +53,19 @@ struct gvm_coverage_t {
         return enabled;
     }
 
+    static bool disasmCacheEnabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("VENTUS_GVM_DISASM_CACHE");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    uint64_t coordinate_csrs = 0;
+    uint64_t coordinate_padding = 0;
+    uint64_t coordinate_mask_errors = 0;
+    uint64_t disasm_hits = 0;
+    uint64_t disasm_scans = 0;
     uint64_t drain_started = 0;
     uint64_t drain_completed = 0;
     uint64_t drain_retired = 0;
