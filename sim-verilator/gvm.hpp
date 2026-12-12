@@ -24,9 +24,7 @@ public:
   void getDut(); // 更新 DUT 成员变量，清空全局变量
   int gvmStep(); // 执行 GVM 步进行为
 
-  void finishCoverage(const char* event) noexcept {
-    if (coverage) coverage->finish(event);
-  }
+  void finishCoverage(const char* event) noexcept;
 
   std::shared_ptr<spdlog::logger> logger;
 
@@ -56,6 +54,10 @@ private:
   void getDutWarpFinish(); // 删除已完成 warp 条目
   void getDutInsnDispatch(); // 添加新指令条目
   void getDutInsnFinish();
+  void getDutScalarStores();
+  bool unexpectedStoreCompletion(const dut_active_warp_t& warp, const insn_t& insn, const char* source);
+  void checkScalarStore(dut_active_warp_t& warp, insn_t& insn, const gvmref_step_return_info_t& step);
+  void releaseWarp(dut_active_warp_t* warp);
   void getDutXRegWbFinish();
   void getDutVRegWbFinish();
   void getDutBarDone();

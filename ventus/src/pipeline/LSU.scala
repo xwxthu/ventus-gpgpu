@@ -297,6 +297,37 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
   (0 until num_thread).foreach( x => {                          // update mask
     mask_next(x) := Mux(reg_save.ctrl.atomic ,reg_save.mask(x)&& !(x.asUInt===PriorityEncoder(reg_save.mask.asUInt)),reg_save.mask(x) && !(addr(x)(xLen-1, xLen-1-dcache_TagBits+1)===tag && addr(x)(xLen-1-dcache_TagBits, xLen-1-dcache_TagBits-dcache_SetIdxBits+1)===setIdx)
     )})
+  if (GVM_ENABLED) {
+    val probe = Module(new gvm.GvmDutScalarStore)
+    val info = reg_save.ctrl.spike_info.get
+    val dc = io.to_dcache.bits
+    val lds = io.to_shared.bits
+    val sharedFire = io.to_shared.fire
+    // Reconstruct the accepted, word-aligned address from the outgoing fields.
+    // LDS setIdx already includes the workgroup offset relative to LDS_BASE.
+    val wordBase = 0.U(dcache_WordOffsetBits.W)
+    val dcAddr = Cat(dc.tag, dc.setIdx, dc.perLaneAddr(0).blockOffset, wordBase)
+    val ldsOffset = Cat(lds.setIdx, lds.perLaneAddr(0).blockOffset, wordBase)
+    val ldsAddr = LDS_BASE.U(xLen.W) + ldsOffset
+    val dcMask = VecInit(dc.perLaneAddr.map(_.activeMask)).asUInt
+    val ldsMask = VecInit(lds.perLaneAddr.map(_.activeMask)).asUInt
+
+    probe.io.clock := clock
+    probe.io.reset := reset.asBool
+    // Keep corrupt write enables and lane masks observable, even on a decoded SW.
+    probe.io.fire := (info.inst === Instructions.SW) && !is_flush && (io.to_dcache.fire || sharedFire)
+    probe.io.sm_id := info.sm_id.pad(32)
+    probe.io.hardware_warp_id := reg_save.ctrl.wid.pad(32)
+    probe.io.pc := info.pc
+    probe.io.inst := info.inst
+    probe.io.dispatch_id := info.dispatch_id.get
+    probe.io.address := Mux(sharedFire, ldsAddr, dcAddr)
+    probe.io.byte_mask := Mux(sharedFire, lds.perLaneAddr(0).wordOffset1H, dc.perLaneAddr(0).wordOffset1H).pad(32)
+    probe.io.data := Mux(sharedFire, lds.data(0), dc.data(0))
+    probe.io.is_write := Mux(sharedFire, lds.isWrite, dc.opcode === 1.U && !dc.isKernelFlush)
+    probe.io.lane_active := Mux(sharedFire, ldsMask, dcMask) === 1.U
+    probe.io.shared := sharedFire
+  }
   // End of Addr Logic
 
   // FSM State Transfer

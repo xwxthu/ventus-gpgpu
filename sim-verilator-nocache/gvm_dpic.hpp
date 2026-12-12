@@ -7,6 +7,10 @@
 #include "gvm_global_var.hpp"
 
 extern "C" {
+// lane_active means exactly lane 0 is active.
+void c_GvmDutScalarStore(int sm_id, int hardware_warp_id, int pc, int inst, int dispatch_id,
+                         int address, int byte_mask, int data, uint8_t is_write, uint8_t lane_active, uint8_t shared);
+
 // CTA -> Warp 分配
 void c_GvmDutCta2Warp(int software_wg_id,
                        int software_warp_id,

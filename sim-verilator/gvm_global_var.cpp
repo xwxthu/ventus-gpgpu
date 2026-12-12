@@ -6,6 +6,7 @@
 #include <map>
 
 std::vector<Cta2WarpData> g_cta2warp_data;
+std::vector<gvm_store::request_t> g_scalar_store_data;
 std::vector<InsnDispatchData> g_insn_dispatch_data;
 std::vector<XRegWritebackData> g_xreg_wb_data;
 std::vector<WarpXRegInitData> g_warp_xreg_init_data;
@@ -18,6 +19,7 @@ std::vector<BarDoneData> g_bar_done_data;
 void gvm_clear_global_trace_buffers() {
   g_cta2warp_data.clear();
   g_insn_dispatch_data.clear();
+  g_scalar_store_data.clear();
   g_xreg_wb_data.clear();
   g_warp_xreg_init_data.clear();
   g_warp_vreg_init_data.clear();

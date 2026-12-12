@@ -8,12 +8,14 @@
 #include <memory>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <spdlog/logger.h>
 
 #include "../../spike/gvmref/gvmref_interface.h"
 #include "gvm_global_var.hpp"
 #include "gvm.hpp"
 #include "../sim-verilator/gvm_compare.hpp"
+#include "../sim-verilator/gvm_store_check.hpp"
 #include "gvm_structs.hpp"
 #include "ventus_rtlsim.h"
 #include <bitset>
@@ -204,7 +206,22 @@ static std::string mask_to_string(const std::array<bool, 32>& mask, size_t n) {
     return s;
 }
 
+void gvm_t::finishCoverage(const char* event) noexcept {
+  if (coverage) coverage->finish(event);
+  if (gvm_store::enabled() && std::strcmp(event, "finish") == 0) {
+    for (const auto& [key, warp] : dut_active_warps) {
+      if (!warp.stores.empty()) {
+        std::fprintf(stderr, "GVM ERROR[STORE_PENDING]: sm_id=%u hw_warp_id=%u count=%zu first_dispatch_id=%u\n",
+                     warp.sm_id, warp.hardware_warp_id, warp.stores.size(), warp.stores.begin()->first);
+      }
+    }
+  }
+}
+
 void gvm_t::getDut() {
+  if (gvm_store::enabled() && !gvmref_get_last_store) {
+    setFatalMismatch("VENTUS_GVM_STORE=1 requires a Spike library with gvmref_get_last_store");
+  }
   getDutWarpNew(); // 添加新 warp 条目
   getDutWarpFinish(); // 删除已完成 warp 条目
   getDutInsnDispatch(); // 添加新指令条目，其中不关心的指令直接置为 single_insn_cmp.cmp_pass = 1
@@ -276,36 +293,44 @@ void gvm_t::getDutWarpFinish() {
             item.sm_id, item.hardware_warp_id
         );
       } else {
-        logger->debug(
-            "GVM info: endprg dispatched, deleting warp sm_id {}, hardware_warp_id {}",
-            warp->sm_id, warp->hardware_warp_id
-        );
-        hw_warp_to_sw_warp.erase(makeHwWarpKey(warp->sm_id, warp->hardware_warp_id));
-        bool has_same_wgslot = false;
-        for (const auto& active_warp : dut_active_warps) {
-          if (active_warp.second.sm_id == warp->sm_id
-              && active_warp.second.wg_slot_id_in_warp_sche == warp->wg_slot_id_in_warp_sche
-              && !(active_warp.second.software_wg_id == warp->software_wg_id
-                   && active_warp.second.software_warp_id == warp->software_warp_id)) {
-            has_same_wgslot = true;
-            break;
-          }
+        if (!warp->stores.empty()) {
+          warp->draining_stores = true;
+        } else {
+          releaseWarp(warp);
         }
-        if (!has_same_wgslot) {
-          sm_wgslot_to_sw_wg.erase(makeSmWgslotKey(warp->sm_id, warp->wg_slot_id_in_warp_sche));
-        }
-        if (coverage) {
-          for (const auto& [id, insn] : warp->insns) {
-            auto& bin = coverage->opcode(insn.insn);
-            bin.discarded_unretired += !insn.retired;
-            bin.discarded_pending += insn.single_insn_cmp.care && insn.single_insn_cmp.cmp_pass == 0;
-          }
-        }
-        dut_active_warps.erase({ warp->software_wg_id, warp->software_warp_id });
       }
       // 这里最好把对应的 ref warp 跑到头
     }
   }
+}
+
+void gvm_t::releaseWarp(dut_active_warp_t* warp) {
+  logger->debug(
+      "GVM info: endprg dispatched, deleting warp sm_id {}, hardware_warp_id {}",
+      warp->sm_id, warp->hardware_warp_id
+  );
+  hw_warp_to_sw_warp.erase(makeHwWarpKey(warp->sm_id, warp->hardware_warp_id));
+  bool has_same_wgslot = false;
+  for (const auto& active_warp : dut_active_warps) {
+    if (active_warp.second.sm_id == warp->sm_id
+        && active_warp.second.wg_slot_id_in_warp_sche == warp->wg_slot_id_in_warp_sche
+        && !(active_warp.second.software_wg_id == warp->software_wg_id
+             && active_warp.second.software_warp_id == warp->software_warp_id)) {
+      has_same_wgslot = true;
+      break;
+    }
+  }
+  if (!has_same_wgslot) {
+    sm_wgslot_to_sw_wg.erase(makeSmWgslotKey(warp->sm_id, warp->wg_slot_id_in_warp_sche));
+  }
+  if (coverage) {
+    for (const auto& [id, insn] : warp->insns) {
+      auto& bin = coverage->opcode(insn.insn);
+      bin.discarded_unretired += !insn.retired;
+      bin.discarded_pending += insn.single_insn_cmp.care && insn.single_insn_cmp.cmp_pass == 0;
+    }
+  }
+  dut_active_warps.erase({ warp->software_wg_id, warp->software_warp_id });
 }
 
 void gvm_t::getDutInsnDispatch() {
@@ -323,6 +348,11 @@ void gvm_t::getDutInsnDispatch() {
     if (scalar_single_cmp_care && getInsnRd(item.insn) == 0) {
       d.single_insn_cmp.care = false;
     }
+    const bool sw = gvm_store::enabled() && gvm_store::is_sw(item.insn);
+    if (sw) {
+      d.care = true;
+      d.single_insn_cmp.care = true;
+    }
     d.single_insn_cmp.dut_done = 0;
     d.single_insn_cmp.ref_done = 0;
     d.single_insn_cmp.cmp_pass = 0;
@@ -332,7 +362,7 @@ void gvm_t::getDutInsnDispatch() {
     d.dispatch_id = item.dispatch_id;
 
     auto* warp = findWarpByHw(item.sm_id, item.hardware_warp_id);
-    if (warp != nullptr) {
+    if (warp != nullptr && !warp->draining_stores) {
       if (warp->insns.find(d.dispatch_id) != warp->insns.end()) {
         if (coverage) ++coverage->duplicate_dispatch;
         logger->error(
@@ -347,7 +377,10 @@ void gvm_t::getDutInsnDispatch() {
               d.care, d.single_insn_cmp.care, scalar_single_cmp_care && getInsnRd(d.insn) == 0, false
           );
         }
-        if (d.single_insn_cmp.care) {
+        if (sw) {
+          warp->stores.try_emplace(d.dispatch_id);
+          if (coverage) ++coverage->store_selected;
+        } else if (d.single_insn_cmp.care) {
           warp->pending_single_insn_cmp_dispatch_ids.insert(d.dispatch_id);
         }
         if (!warp->base_dispatch_id_set) {
@@ -373,6 +406,7 @@ void gvm_t::getDutInsnFinish() {
   getDutXRegWbFinish();
   getDutVRegWbFinish();
   getDutBarDone();
+  getDutScalarStores();
 }
 void gvm_t::getDutXRegWbFinish() {
   for (const auto& item : g_xreg_wb_data) {
@@ -395,6 +429,7 @@ void gvm_t::getDutXRegWbFinish() {
     }
     auto insn_it = warp->insns.find(item.dispatch_id);
     if ((insn_it != warp->insns.end()) && (insn_it->second.done != 1)) {
+      if (unexpectedStoreCompletion(*warp, insn_it->second, "XREG")) continue;
       if (insn_it->second.pc != item.pc || insn_it->second.insn != item.insn || !insn_it->second.care) {
         logger->error(
             "GVM ERROR[XREG_WB_META]: xreg wb metadata mismatch sm_id={}, hw_warp_id={}, dispatch_id={}, dut_pc=0x{:08x}, dut_insn=0x{:08x}, wb_pc=0x{:08x}, wb_insn=0x{:08x}",
@@ -442,6 +477,7 @@ void gvm_t::getDutVRegWbFinish() {
       }
       auto insn_it = warp->insns.find(item.second.dispatch_id);
       if (insn_it != warp->insns.end() && (insn_it->second.single_insn_cmp.dut_done != 1)) {
+        if (unexpectedStoreCompletion(*warp, insn_it->second, "VREG")) continue;
         if (insn_it->second.pc != item.second.pc || insn_it->second.insn != item.second.insn || insn_it->second.care) {
           logger->error(
               "GVM ERROR[VREG_WB_META]: vreg wb metadata mismatch sm_id={}, hw_warp_id={}, dispatch_id={}, dut_pc=0x{:08x}, dut_insn=0x{:08x}, wb_pc=0x{:08x}, wb_insn=0x{:08x}",
@@ -497,6 +533,7 @@ void gvm_t::getDutBarDone() {
         }
         for (auto& insn: warp_it.second.insns) {
           if (insn.second.pc == item.pc) {
+            if (unexpectedStoreCompletion(warp_it.second, insn.second, "BARRIER")) continue;
             if(insn.second.done == false) {
               found = true;
             }
@@ -662,6 +699,7 @@ void gvm_t::clearGlobal() {
   // 清空全局变量
   g_cta2warp_data.clear();
   g_insn_dispatch_data.clear();
+  g_scalar_store_data.clear();
   // g_sgprUsage.clear();
   g_xreg_wb_data.clear();
   g_warp_xreg_init_data.clear();
@@ -868,7 +906,9 @@ void gvm_t::stepRef() {
       }
       // assert(next2_gvmref_pc != next_gvmref_pc); // REF 的 PC 应当已经更新
 
-      if (cur_insn.single_insn_cmp.care) {
+      if (gvm_store::enabled() && gvm_store::is_sw(cur_insn.insn)) {
+        checkScalarStore(warp_it->second, cur_insn, gvmref_step_return_info);
+      } else if (cur_insn.single_insn_cmp.care) {
         // 若为 single_insn_cmp.care 的指令，则从 spike 返回值中提取指令执行结果
         switch (gvmref_step_return_info.insn_result.insn_type) {
           // 对于相同的指令类型，gvmref 认为的指令集合可为 RTL 认为的指令集合的子集
@@ -1162,7 +1202,12 @@ int gvm_t::doRetireCmp() {
 }
 
 void gvm_t::clearInsnItem() {
-  for (auto& warp: dut_active_warps) {
+  for (auto it = dut_active_warps.begin(); it != dut_active_warps.end();) {
+    auto& warp = *it++;
+    if (warp.second.draining_stores && warp.second.stores.empty()) {
+      releaseWarp(&warp.second);
+      continue;
+    }
     for (auto insn_it = warp.second.insns.begin(); insn_it != warp.second.insns.end(); ) {
       if ((insn_it->second.single_insn_cmp.cmp_pass != 0)
         && (insn_it->second.retired == true)) {

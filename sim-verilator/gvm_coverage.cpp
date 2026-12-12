@@ -1,4 +1,5 @@
 #include "gvm_coverage.hpp"
+#include "gvm_store.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -92,6 +93,12 @@ void gvm_coverage_t::finish(const char* event, const char* detail) noexcept {
             { "ref_calls", ref_calls },
             { "ref_executed", ref_executed },
             { "ref_no_result", ref_no_result },
+            { "store_enabled", gvm_store::enabled() },
+            { "store_selected", store_selected },
+            { "store_compared", store_compared },
+            { "store_failed", store_failed },
+            { "store_pending", store_selected - store_compared },
+            { "store_protocol_errors", store_protocol_errors },
             { "mstatus_checks", mstatus_checks },
             { "mstatus_raw_differences", mstatus_raw_differences },
             { "fp_repair_calls", fp_repair_calls },

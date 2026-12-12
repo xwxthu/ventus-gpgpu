@@ -9,6 +9,17 @@
 
 extern "C" {
 
+void c_GvmDutScalarStore(int sm_id, int hardware_warp_id, int pc, int inst, int dispatch_id,
+                         int address, int byte_mask, int data, uint8_t is_write, uint8_t lane_active, uint8_t shared) {
+  if (!gvm_store::enabled()) return;
+  g_scalar_store_data.push_back({
+      static_cast<uint32_t>(sm_id), static_cast<uint32_t>(hardware_warp_id),
+      static_cast<uint32_t>(pc), static_cast<uint32_t>(inst), static_cast<uint32_t>(dispatch_id),
+      static_cast<uint32_t>(address), static_cast<uint32_t>(byte_mask), static_cast<uint32_t>(data),
+      is_write != 0, lane_active != 0, shared != 0
+  });
+}
+
 // CTA -> Warp 分配
 void c_GvmDutCta2Warp(int software_wg_id,
                        int software_warp_id,

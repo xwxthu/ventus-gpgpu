@@ -7,6 +7,9 @@
 #include <tuple>
 #include <map>
 #include <array>
+#include "../sim-verilator/gvm_store.hpp"
+
+extern std::vector<gvm_store::request_t> g_scalar_store_data;
 
 // CTA -> Warp 分配
 struct Cta2WarpData {

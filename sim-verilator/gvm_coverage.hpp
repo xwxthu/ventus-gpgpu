@@ -52,6 +52,10 @@ struct gvm_coverage_t {
     uint64_t ref_calls = 0;
     uint64_t ref_executed = 0;
     uint64_t ref_no_result = 0;
+    uint64_t store_selected = 0;
+    uint64_t store_compared = 0;
+    uint64_t store_failed = 0;
+    uint64_t store_protocol_errors = 0;
     uint64_t mstatus_checks = 0;
     uint64_t mstatus_raw_differences = 0;
     uint64_t fp_repair_calls = 0;

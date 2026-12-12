@@ -80,3 +80,13 @@ GVM_TEST_CXXFLAGS='-O1 -g0 -fsanitize=address,undefined -fno-sanitize-recover=al
 ## 浮点判据
 
 比较与同步使用 gvm_compare.hpp 中的同一判据。位型完全相同时通过。位型不同的非有限数、符号不同的两个零会报告差异。其他有限数按绝对和相对容差判断。对 NaN 载荷和带符号零的严格比较属于本实验的选择，并不表示所有 ISA 都要求这些位相同。两个阈值沿用原实现。
+
+## 可选标量 SW 比对
+
+在进程启动前设置 `VENTUS_GVM_STORE=1` 选用此项，首次读取后缓存。默认沿用原有寄存器与屏障策略。需要启用 GVM 和指令跟踪的新版 RTL，以及开启提交日志且导出 `gvmref_get_last_store` 的 Spike 库。关闭检查时可继续使用旧库。开启后缺失符号会触发 `fatal_mismatch`。仅更新 C++、沿用旧版生成 RTL 时，收不到 LSU 请求，运行结果不完整。
+
+- 选择对齐的 RV32 标量 SW 编码 `(insn & 0x707f) == 0x2023`。DUT 仅采样 LSU 的 DCache 或共享内存请求握手，按 SM、硬件 warp、派发号、PC 和指令字匹配。反压期间不采样。精确检查写使能、仅 lane 0 有效、字地址、4 字节掩码和 32 位数据。Spike 的地址和数据来自本 warp 当步的 MMU 写日志，必须恰有一条对齐的四字节写入。其余情况均记为比较失败。
+- SW 同时计入 RGIS 和 PICS。握手到达才能退休，按程序序步进 Spike 后立即读取对应提交日志。ENDPRG 已派发但仍有 SW 待比较时保留 warp，直至该队列清空。缺失请求可阻止后续退休。
+- 设置 `VENTUS_GVM_COVERAGE` 后，JSONL 额外导出 `store_enabled`、`store_selected`、`store_compared`、`store_failed`、`store_pending` 和 `store_protocol_errors`。`store_pending = store_selected - store_compared`。失败数属于已比较数。身份不匹配、重复、无对应 SW 和异类完成事件单列协议错误。正常收尾仍未核验完毕时输出 `GVM ERROR[STORE_PENDING]`。判定完整通过需检查待比较数、失败数、协议错误数都为零，并核对选择数符合工作负载预期。单条失配沿用原先记录错误后继续的行为。
+- 范围仅到 LSU 的请求边界。地址依据实际请求的字偏移拼接，丢弃了原有效地址低两位。共享内存按当前 LDS 基址和索引恢复。未覆盖未对齐访问、字节或半字 Store、向量写、原子指令、缓存内部更新、最终可见性或独立的目标端口校验。
+- 关闭时仍有随 GVM 生成的探针、对 SW 的 DPI 调用与空容器开销，关闭的 C++ 回调立即返回。没有为每条非 SW 指令分配数据记录。

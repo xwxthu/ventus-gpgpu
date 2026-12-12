@@ -41,9 +41,12 @@ class CoverageTests(unittest.TestCase):
                 check=True,
             )
 
-    def run_case(self, backend, scenario, output, code=0):
+    def run_case(self, backend, scenario, output, code=0, store=False):
         env = os.environ.copy()
         env.pop(ENV, None)
+        env.pop("VENTUS_GVM_STORE", None)
+        if store:
+            env["VENTUS_GVM_STORE"] = "1"
         if output is not None:
             env[ENV] = str(output)
         proc = subprocess.run(
@@ -77,6 +80,14 @@ class CoverageTests(unittest.TestCase):
 
     def check_counts(self, row, **expected):
         self.assertEqual({key: row[key] for key in expected}, expected)
+
+    def test_store_missing_symbol(self):
+        for backend in BACKENDS:
+            path = self.work / f"{backend}-missing-store.jsonl"
+            self.run_case(backend, "empty", path, -signal.SIGABRT, store=True)
+            row = json.loads(path.read_text())
+            self.check_counts(row, event="fatal_mismatch", store_enabled=True, store_selected=0)
+            self.assertIn("gvmref_get_last_store", row["detail"])
 
     def test_mixed(self):
         for backend in BACKENDS:

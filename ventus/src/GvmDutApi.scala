@@ -355,6 +355,48 @@ class GvmDutVRegWriteback extends ExtModule with HasExtModuleInline {
     """.stripMargin)
 }
 
+// A scalar store accepted at the LSU request boundary. No signals drive the DUT.
+class GvmDutScalarStore extends ExtModule with HasExtModuleInline {
+  val io = IO(new Bundle {
+    val clock            = Input(Clock())
+    val reset            = Input(Bool())
+    val fire             = Input(Bool())
+    val sm_id            = Input(UInt(32.W))
+    val hardware_warp_id = Input(UInt(32.W))
+    val pc               = Input(UInt(32.W))
+    val inst             = Input(UInt(32.W))
+    val dispatch_id      = Input(UInt(32.W))
+    val address          = Input(UInt(32.W))
+    val byte_mask        = Input(UInt(32.W))
+    val data             = Input(UInt(32.W))
+    val is_write         = Input(Bool())
+    val lane_active      = Input(Bool())
+    val shared           = Input(Bool())
+  })
+
+  setInline("GvmDutScalarStore.sv",
+    """
+    |module GvmDutScalarStore (
+    |  input wire io_clock, io_reset, io_fire,
+    |  input wire [31:0] io_sm_id, io_hardware_warp_id, io_pc, io_inst, io_dispatch_id,
+    |  input wire [31:0] io_address, io_byte_mask, io_data,
+    |  input wire io_is_write, io_lane_active, io_shared
+    |);
+    |  import "DPI-C" function void c_GvmDutScalarStore(
+    |    input int sm_id, hardware_warp_id, pc, inst, dispatch_id,
+    |    input int address, byte_mask, data,
+    |    input bit is_write, lane_active, shared
+    |  );
+    |  always @(posedge io_clock) begin
+    |    if (!io_reset && io_fire) begin
+    |      c_GvmDutScalarStore(io_sm_id, io_hardware_warp_id, io_pc, io_inst, io_dispatch_id,
+    |                          io_address, io_byte_mask, io_data, io_is_write, io_lane_active, io_shared);
+    |    end
+    |  end
+    |endmodule
+    """.stripMargin)
+}
+
 class GvmDutBarrierDone extends ExtModule with HasExtModuleInline {
   val io = IO(new Bundle {
     val clock          = Input(Clock())
