@@ -216,7 +216,7 @@ void gvm_t::getDut() {
 
 void gvm_t::getDutWarpNew() {
   for (const auto& item : g_cta2warp_data) {
-    dut_active_warp_t d;
+    dut_active_warp_t d{};
     d.sm_id = item.sm_id;
     d.hardware_warp_id = item.hardware_warp_id;
     d.software_wg_id = item.software_wg_id;
@@ -299,7 +299,7 @@ void gvm_t::getDutWarpFinish() {
 
 void gvm_t::getDutInsnDispatch() {
   for (const auto& item : g_insn_dispatch_data) {
-    insn_t d;
+    insn_t d{}; // REF may return DONT_CARE without populating a result.
     d.pc = item.pc;
     d.insn = item.insn;
     d.extended = item.is_extended;
@@ -709,7 +709,10 @@ void gvm_t::checkRetire() {
         break;
       }
     }
-    ++it;
+    // Only skip a blocking instruction or a barrier. An exhausted prefix is already at end().
+    if (it != warp.second.insns.end()) {
+      ++it;
+    }
     bool retiring = true;
     for (; it != warp.second.insns.end(); ++it) {
       if (barriered) {
