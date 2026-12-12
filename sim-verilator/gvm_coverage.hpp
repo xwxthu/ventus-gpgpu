@@ -1,0 +1,68 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <sys/types.h>
+
+// Session-local dynamic counts. One bin per 7-bit opcode, never per PC, lane or dispatch ID.
+struct gvm_coverage_t {
+    struct opcode_counts_t {
+        uint64_t tracked = 0;
+        uint64_t rgis = 0;
+        uint64_t pics = 0;
+        uint64_t skipped_x0 = 0;
+        uint64_t skipped_mstatus = 0;
+        uint64_t retired = 0;
+        uint64_t passed = 0;
+        uint64_t failed = 0;
+        uint64_t unknown = 0;
+        uint64_t discarded_unretired = 0;
+        uint64_t discarded_pending = 0;
+
+        void dispatch(bool gates_retirement, bool selected, bool x0, bool mstatus) {
+            ++tracked;
+            rgis += gates_retirement;
+            if (selected)
+                ++pics;
+            else if (x0)
+                ++skipped_x0;
+            else if (mstatus)
+                ++skipped_mstatus;
+        }
+
+        void compared(int cmp_pass) {
+            if (cmp_pass == 1)
+                ++passed;
+            else if (cmp_pass == -1)
+                ++failed;
+            else
+                ++unknown;
+        }
+    };
+
+    uint64_t endprg = 0;
+    uint64_t no_warp = 0;
+    uint64_t duplicate_dispatch = 0;
+    uint64_t retire_batches = 0;
+    uint64_t barrier_retries = 0;
+    uint64_t pc_checks = 0;
+    uint64_t pc_mismatches = 0;
+    uint64_t ref_calls = 0;
+    uint64_t ref_executed = 0;
+    uint64_t ref_no_result = 0;
+    uint64_t fp_repair_calls = 0;
+
+    static std::unique_ptr<gvm_coverage_t> fromEnv(const char* backend);
+    ~gvm_coverage_t() { finish("destroyed"); }
+    opcode_counts_t& opcode(uint32_t insn) { return bins[insn & 0x7f]; }
+    void finish(const char* event, const char* detail = nullptr) noexcept;
+
+private:
+    std::array<opcode_counts_t, 128> bins {};
+    std::string path;
+    const char* backend = nullptr;
+    pid_t owner = 0;
+    bool finished = false;
+};

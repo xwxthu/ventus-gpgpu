@@ -1,0 +1,138 @@
+"""Run the GVM C++ cores with synthetic probes. No Verilator build or Spike library required."""
+
+import json
+import os
+from pathlib import Path
+import resource
+import shlex
+import signal
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REF = Path(os.environ.get("GVM_REF_INCLUDE_DIR", ROOT.parents[1] / "spike/gvmref")).resolve()
+ENV = "VENTUS_GVM_COVERAGE"
+BACKENDS = {"gvm-with-cache": ROOT, "gvm-no-cache": ROOT.parent / "sim-verilator-nocache"}
+
+
+def disable_core_dump():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+class CoverageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.work = Path(temp.name)
+        for backend, src in BACKENDS.items():
+            subprocess.run(
+                [
+                    *shlex.split(os.environ.get("CXX", "c++")),
+                    *shlex.split(os.environ.get("GVM_TEST_CXXFLAGS", "-O0 -D_GLIBCXX_DEBUG")),
+                    "-std=c++20", "-UNDEBUG", "-DSPDLOG_COMPILED_LIB", "-DENABLE_GVM=1",
+                    f"-I{src}", f"-I{REF}",
+                    ROOT / "tests/gvm_coverage_test.cpp", ROOT / "gvm_coverage.cpp",
+                    src / "gvm.cpp", src / "gvm_care_insns.cpp", src / "gvm_global_var.cpp",
+                    "-lspdlog", "-lfmt", "-pthread", "-o", cls.work / backend,
+                ],
+                check=True,
+            )
+
+    def run_case(self, backend, scenario, output, code=0):
+        env = os.environ.copy()
+        env.pop(ENV, None)
+        if output is not None:
+            env[ENV] = str(output)
+        proc = subprocess.run(
+            [self.work / backend, scenario], cwd=self.work, timeout=10,
+            env=env, capture_output=True, text=True, preexec_fn=disable_core_dump,
+        )
+        self.assertEqual(proc.returncode, code, (backend, scenario, proc.stderr))
+        return proc
+
+    def summary(self, backend, scenario, event="finish"):
+        path = self.work / f"{backend}-{scenario}.jsonl"
+        self.run_case(backend, scenario, path, 0 if event == "finish" else -signal.SIGABRT)
+        row = json.loads(path.read_text())
+        self.assertEqual((row["schema"], row["version"]), ("ventus.gvm.coverage", 1))
+        self.assertEqual((row["backend"], row["event"]), (backend, event))
+        total = row["totals"]
+        bins = row["by_opcode"].values()
+        for key, count in total.items():
+            self.assertEqual(count, sum(b[key] for b in bins), key)
+        self.assertEqual(row["dispatch_events"], total["tracked"] + row["endprg"]
+                         + row["no_warp"] + row["duplicate_dispatch"])
+        for b in [total, *bins]:
+            self.assertEqual(b["tracked"], b["retired"] + b["unretired"])
+            self.assertEqual(b["tracked"], b["pics"] + b["skipped"])
+            self.assertEqual(b["pics"], b["compared"] + b["unknown"] + b["pending"])
+            self.assertEqual(b["compared"], b["passed"] + b["failed"])
+            self.assertEqual(b["skipped"], b["skipped_x0"] + b["skipped_mstatus"] + b["skipped_other"])
+            self.assertLessEqual(b["discarded_pending"], b["pending"])
+            self.assertLessEqual(b["discarded_unretired"], b["unretired"])
+        return row
+
+    def check_counts(self, row, **expected):
+        self.assertEqual({key: row[key] for key in expected}, expected)
+
+    def test_mixed(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "mixed")
+            self.check_counts(row, dispatch_events=13, endprg=1, no_warp=1, fp_repair_calls=1,
+                              ref_no_result=1, retire_batches=1, pc_checks=10)
+            self.check_counts(row["totals"], tracked=11, rgis=6, pics=9, retired=10, skipped_x0=1,
+                              skipped_other=1, passed=4, failed=3, unknown=0, pending=2,
+                              discarded_pending=2, discarded_unretired=1)
+            self.check_counts(row["by_opcode"]["87"], tracked=4, retired=4, passed=2, failed=1, pending=1)
+
+    def test_barrier(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "barrier")
+            self.check_counts(row, retire_batches=2, pc_checks=5, ref_calls=5, barrier_retries=2)
+            self.check_counts(row["totals"], retired=2, tracked=2, skipped=2, passed=0)
+
+    def test_extended(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "extended")
+            self.check_counts(row, pc_checks=1, ref_calls=3, ref_executed=2, retire_batches=1)
+            self.check_counts(row["totals"], tracked=1, passed=1, retired=1)
+
+    def test_existing_policy_differences(self):
+        cached = self.summary("gvm-with-cache", "policy")
+        uncached = self.summary("gvm-no-cache", "policy")
+        self.check_counts(cached["totals"], rgis=3, skipped_mstatus=1, passed=2, failed=0)
+        self.check_counts(uncached["totals"], rgis=2, skipped_other=1, passed=1, failed=1)
+
+    def test_abort(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "fatal", "fatal_mismatch")
+            self.assertIn("PC mismatch", row["detail"])
+            self.check_counts(row, pc_checks=1, pc_mismatches=1, retire_batches=0)
+            self.check_counts(row["totals"], pending=1, retired=0, compared=0)
+            row = self.summary(backend, "duplicate", "internal_assert")
+            self.check_counts(row, dispatch_events=2, duplicate_dispatch=1)
+            self.check_counts(row["totals"], tracked=1, pending=1)
+
+    def test_fork_empty_append(self):
+        for backend in BACKENDS:
+            path = self.work / f"{backend}-append.jsonl"
+            for case in ("fork", "empty"):
+                self.run_case(backend, case, path)
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual([row["event"] for row in rows], ["finish", "finish"])
+            self.assertTrue(all(not row["by_opcode"] and not any(row["totals"].values()) for row in rows))
+
+    def test_disabled_and_unwritable(self):
+        for backend in BACKENDS:
+            for off in (None, ""):
+                proc = self.run_case(backend, "mixed", off)
+                self.assertEqual(proc.stderr, "")
+            proc = self.run_case(backend, "mixed", self.work / "missing/coverage.jsonl")
+            self.assertIn("GVM coverage: cannot open", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

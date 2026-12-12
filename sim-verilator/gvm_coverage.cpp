@@ -1,0 +1,105 @@
+#include "gvm_coverage.hpp"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <nlohmann/json.hpp>
+#include <unistd.h>
+
+using nlohmann::json;
+
+std::unique_ptr<gvm_coverage_t> gvm_coverage_t::fromEnv(const char* backend) {
+    const char* path = std::getenv("VENTUS_GVM_COVERAGE");
+    if (!path || !*path)
+        return nullptr;
+    auto coverage = std::make_unique<gvm_coverage_t>();
+    coverage->path = path;
+    coverage->backend = backend;
+    coverage->owner = getpid();
+    return coverage;
+}
+
+static json counts(const gvm_coverage_t::opcode_counts_t& bin) {
+    // Unfinished instructions survive in the totals even when endprg removed their ROB.
+    const uint64_t compared = bin.passed + bin.failed;
+    const uint64_t skipped = bin.tracked - bin.pics;
+    return {
+        { "tracked", bin.tracked },
+        { "rgis", bin.rgis },
+        { "pics", bin.pics },
+        { "skipped", skipped },
+        { "skipped_x0", bin.skipped_x0 },
+        { "skipped_mstatus", bin.skipped_mstatus },
+        { "skipped_other", skipped - bin.skipped_x0 - bin.skipped_mstatus },
+        { "compared", compared },
+        { "passed", bin.passed },
+        { "failed", bin.failed },
+        { "unknown", bin.unknown },
+        { "pending", bin.pics - compared - bin.unknown },
+        { "retired", bin.retired },
+        { "unretired", bin.tracked - bin.retired },
+        { "discarded_pending", bin.discarded_pending },
+        { "discarded_unretired", bin.discarded_unretired },
+    };
+}
+
+// Append one complete line in a single write. Coverage errors must not change the simulation verdict.
+static void append_line(const std::string& path, const std::string& line) {
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        std::fprintf(stderr, "GVM coverage: cannot open %s: %s\n", path.c_str(), std::strerror(errno));
+        return;
+    }
+    ssize_t written;
+    do {
+        written = write(fd, line.data(), line.size());
+    } while (written < 0 && errno == EINTR);
+    if (close(fd) != 0 || written != static_cast<ssize_t>(line.size()))
+        std::fprintf(stderr, "GVM coverage: incomplete write to %s\n", path.c_str());
+}
+
+void gvm_coverage_t::finish(const char* event, const char* detail) noexcept {
+    // A snapshot replay inherits the parent's counters. Never emit them twice.
+    if (finished || owner != getpid())
+        return;
+    finished = true;
+    try {
+        json totals = counts({});
+        json by_opcode = json::object();
+        for (size_t i = 0; i < bins.size(); ++i) {
+            if (bins[i].tracked == 0)
+                continue;
+            auto& row = by_opcode[std::to_string(i)] = counts(bins[i]);
+            for (auto& [key, sum] : totals.items())
+                sum = sum.get<uint64_t>() + row.at(key).get<uint64_t>();
+        }
+        json summary = {
+            { "schema", "ventus.gvm.coverage" },
+            { "version", 1 },
+            { "backend", backend },
+            { "pid", owner },
+            { "event", event },
+            { "dispatch_events", totals.at("tracked").get<uint64_t>() + endprg + no_warp + duplicate_dispatch },
+            { "endprg", endprg },
+            { "no_warp", no_warp },
+            { "duplicate_dispatch", duplicate_dispatch },
+            { "retire_batches", retire_batches },
+            { "barrier_retries", barrier_retries },
+            { "pc_checks", pc_checks },
+            { "pc_mismatches", pc_mismatches },
+            { "ref_calls", ref_calls },
+            { "ref_executed", ref_executed },
+            { "ref_no_result", ref_no_result },
+            { "fp_repair_calls", fp_repair_calls },
+            { "totals", totals },
+            { "by_opcode", by_opcode },
+        };
+        if (detail)
+            summary["detail"] = detail;
+        append_line(path, summary.dump() + "\n");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "GVM coverage: cannot serialize %s: %s\n", path.c_str(), error.what());
+    }
+}

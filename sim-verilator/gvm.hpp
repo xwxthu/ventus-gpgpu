@@ -11,6 +11,7 @@
 #include <spdlog/logger.h>
 
 #include "gvmref_interface.h"
+#include "gvm_coverage.hpp"
 #include "gvm_global_var.hpp"
 #include "gvm_structs.hpp"
 
@@ -22,6 +23,10 @@ public:
 
   void getDut(); // 更新 DUT 成员变量，清空全局变量
   int gvmStep(); // 执行 GVM 步进行为
+
+  void finishCoverage(const char* event) noexcept {
+    if (coverage) coverage->finish(event);
+  }
 
   std::shared_ptr<spdlog::logger> logger;
 
@@ -42,6 +47,7 @@ private:
   std::unordered_map<uint32_t, bool> single_cmp_care_cache;
   std::unordered_map<uint32_t, bool> fp32_vreg_cache;
   std::unordered_map<uint32_t, bool> barrier_care_cache;
+  std::unique_ptr<gvm_coverage_t> coverage = gvm_coverage_t::fromEnv("gvm-with-cache");
   bool fatal_mismatch = false;
   std::string fatal_mismatch_msg;
 

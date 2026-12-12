@@ -40,7 +40,7 @@ uint32_t gvm_t::getNumWgSlotPerSm() {
 
   if (ventus_rtlsim_get_parameter("num_block", &num_wg_slot_per_sm) != 0 || num_wg_slot_per_sm == 0) {
     logger->error("GVM INTERNAL error: failed to query RTL parameter num_block.");
-    assert(0);
+    assert((finishCoverage("internal_assert"), false));
   }
   return num_wg_slot_per_sm;
 }
@@ -123,6 +123,7 @@ void gvm_t::setFatalMismatch(const std::string& msg) {
   fatal_mismatch = true;
   fatal_mismatch_msg = msg;
   logger->error("GVM ERROR[FATAL]: {}", msg);
+  if (coverage) coverage->finish("fatal_mismatch", msg.c_str());
   std::abort();
 }
 
@@ -172,7 +173,7 @@ void gvm_t::disasm(uint32_t insn, char* insn_name) {
   if (matched_names.size() > 1) {
     logger->error("GVM INTERNAL error: multiple disasm matches for insn 0x{:08x}: {}"
       , insn, fmt::join(matched_names, " "));
-    assert(0);
+    assert((finishCoverage("internal_assert"), false));
   } else {
     strcpy(insn_name, matched_names[0].c_str());
   }
@@ -243,12 +244,12 @@ void gvm_t::getDutWarpNew() {
     if (found_sw) {
       logger->error("GVM INTERNAL error: repeated cta2warp dispatch with same software_wg_id {} & software_warp_id {}.",
         d.software_wg_id, d.software_warp_id);
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
     }
     if (found_hw) {
       logger->error("GVM INTERNAL error: repeated cta2warp dispatch with same sm_id {} & hardware_warp_id {}.",
         d.sm_id, d.hardware_warp_id);
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
     }
     warp_key_t key { d.software_wg_id, d.software_warp_id };
     dut_active_warps[key] = d;
@@ -290,6 +291,13 @@ void gvm_t::getDutWarpFinish() {
         if (!has_same_wgslot) {
           sm_wgslot_to_sw_wg.erase(makeSmWgslotKey(warp->sm_id, warp->wg_slot_id_in_warp_sche));
         }
+        if (coverage) {
+          for (const auto& [id, insn] : warp->insns) {
+            auto& bin = coverage->opcode(insn.insn);
+            bin.discarded_unretired += !insn.retired;
+            bin.discarded_pending += insn.single_insn_cmp.care && insn.single_insn_cmp.cmp_pass == 0;
+          }
+        }
         dut_active_warps.erase({ warp->software_wg_id, warp->software_warp_id });
       }
       // 这里最好把对应的 ref warp 跑到头
@@ -326,13 +334,19 @@ void gvm_t::getDutInsnDispatch() {
     auto* warp = findWarpByHw(item.sm_id, item.hardware_warp_id);
     if (warp != nullptr) {
       if (warp->insns.find(d.dispatch_id) != warp->insns.end()) {
+        if (coverage) ++coverage->duplicate_dispatch;
         logger->error(
             "GVM INTERNAL error: duplicate dispatch_id {} in warp sm_id {}, hardware_warp_id {}",
             d.dispatch_id, item.sm_id, item.hardware_warp_id
         );
-        assert(0);
+        assert((finishCoverage("internal_assert"), false));
       } else {
         warp->insns[d.dispatch_id] = d;
+        if (coverage) {
+          coverage->opcode(d.insn).dispatch(
+              d.care, d.single_insn_cmp.care, scalar_single_cmp_care && getInsnRd(d.insn) == 0, is_mstatus_csr
+          );
+        }
         if (d.single_insn_cmp.care) {
           warp->pending_single_insn_cmp_dispatch_ids.insert(d.dispatch_id);
         }
@@ -343,6 +357,9 @@ void gvm_t::getDutInsnDispatch() {
           warp->next_retire_dispatch_id = d.dispatch_id;
         }
       }
+    } else if (coverage) {
+      if (item.insn == 0x0000400B) ++coverage->endprg;
+      else ++coverage->no_warp;
     }
     // 目前获取 warp 结束的标志是 endprg dispatch，
     // 但这距离 endprg 真正执行完成还有一段时间，
@@ -468,7 +485,7 @@ void gvm_t::getDutBarDone() {
           "GVM INTERNAL error: barrier insn should not be in single-insn-cmp list, insn=0x{:08x}",
           item.insn
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     } // barrier 指令不参与单指令比对
     bool found = false;
@@ -539,7 +556,7 @@ void gvm_t::getDutXReg() {
           "GVM INTERNAL error: xreg snapshot too small for warp sw_wg={}, sw_warp={}, snapshot_size={}, xreg_usage={}",
           warp.software_wg_id, warp.software_warp_id, snapshot->xreg_data.size(), warp.xreg_usage
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     }
     for (uint32_t i = 0; i < warp.xreg_usage; ++i) {
@@ -583,7 +600,7 @@ void gvm_t::getDutVReg() {
           "GVM INTERNAL error: vreg snapshot too small for warp sw_wg={}, sw_warp={}, snapshot_size={}, vreg_usage={}",
           warp.software_wg_id, warp.software_warp_id, snapshot->vreg_data.size(), warp.vreg_usage
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     }
     for (uint32_t i = 0; i < warp.vreg_usage; ++i) {
@@ -605,7 +622,7 @@ void gvm_t::getDutWarpNewSetRefXReg() {
           "GVM INTERNAL error: cannot find new warp for xreg sync, software_wg_id={}, software_warp_id={}",
           item.software_wg_id, item.software_warp_id
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     }
     auto &warp = warp_it->second;
@@ -627,7 +644,7 @@ void gvm_t::getDutWarpNewSetRefVReg() {
           "GVM INTERNAL error: cannot find new warp for vreg sync, software_wg_id={}, software_warp_id={}",
           item.software_wg_id, item.software_warp_id
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     }
     auto &warp = warp_it->second;
@@ -681,7 +698,7 @@ void gvm_t::checkRetire() {
           "GVM INTERNAL error: next_retire_dispatch_id already retired, sw_wg={}, sw_warp={}, dispatch_id={}",
           warp.second.software_wg_id, warp.second.software_warp_id, warp.second.next_retire_dispatch_id
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     }
 
@@ -697,7 +714,7 @@ void gvm_t::checkRetire() {
       if (it->second.care == false) {
         if (isInsnCareCached(it->second.insn, barrier_insns, barrier_care_cache)) {
           logger->error("GVM INTERNAL error: barrier insn cannot be non-retire-care");
-          assert(0);
+          assert((finishCoverage("internal_assert"), false));
         }
         temp_retire_cnt++;
       } else if (it->second.done == true) {
@@ -766,6 +783,10 @@ void gvm_t::stepRef() {
                                  gvmref_step_return_info_t* ret) -> bool {
     do {
       gvmref_step(software_wg_id, software_warp_id, ret);
+      if (coverage) {
+        ++coverage->ref_calls;
+        coverage->ref_executed += ret->insn_executed != 0;
+      }
       if (ret->insn_executed) {
         return true;
       }
@@ -781,7 +802,7 @@ void gvm_t::stepRef() {
           "GVM INTERNAL error: invalid retire item sw_wg={}, sw_warp={}, retire_cnt={}",
           item.software_wg_id, item.software_warp_id, item.retire_cnt
       );
-      assert(0);
+      assert((finishCoverage("internal_assert"), false));
       continue;
     }
 
@@ -802,7 +823,9 @@ void gvm_t::stepRef() {
       next_gvmref_pc = gvmref_get_next_pc(item.software_wg_id, item.software_warp_id);
       uint32_t next_dut_pc;
       next_dut_pc = cur_insn.pc;
+      if (coverage) ++coverage->pc_checks;
       if (next_dut_pc != next_gvmref_pc) {
+        if (coverage) ++coverage->pc_mismatches;
         setFatalMismatch(
             fmt::format(
                 "PC mismatch sm_id={}, hw_warp_id={}, sw_wg={}, sw_warp={}, dut_next_pc=0x{:08x}, ref_next_pc=0x{:08x}",
@@ -832,7 +855,7 @@ void gvm_t::stepRef() {
                 "GVM INTERNAL error: barrier_retry already set before, sw_wg={}, sw_warp={}",
                 item.software_wg_id, item.software_warp_id
             );
-            assert(0);
+            assert((finishCoverage("internal_assert"), false));
           }
           item.barrier_retry = true; // 该 warp 包含 barrier 指令，且 REF PC 未前进，标记 barrier_retry
         }
@@ -899,6 +922,7 @@ void gvm_t::stepRef() {
                 fix_data.data.assign(
                     cur_insn.single_insn_cmp.dut_result.vreg_result.rd.begin(),
                     cur_insn.single_insn_cmp.dut_result.vreg_result.rd.begin() + warp_it->second.num_thread);
+                if (coverage) ++coverage->fp_repair_calls;
                 gvmref_set_warp_single_vreg(item.software_wg_id, item.software_warp_id, fix_data);
                 // 同步修正 ref_result，使 doSingleInsnCmp 不报错
                 for (uint32_t i = 0; i < warp_it->second.num_thread; i++) {
@@ -912,6 +936,7 @@ void gvm_t::stepRef() {
             break;
         }
         if (cur_insn.single_insn_cmp.ref_done == 0) {
+          if (coverage) ++coverage->ref_no_result;
           logger->debug(fmt::format("GVM WARN[INSN_TYPE]: suspected dut/ref insn-type mismatch on pc: 0x{:08x}, insn: 0x{:08x}.",
             cur_insn.pc, cur_insn.insn)); // cmp care 但 ref 返回的 insn type 非 care
           volatile bool temp_flag = cur_insn.single_insn_cmp.ref_done;
@@ -923,6 +948,10 @@ void gvm_t::stepRef() {
       }
       if (!item.barrier_retry) {
         cur_insn.retired = true;
+        if (coverage) {
+          ++coverage->opcode(cur_insn.insn).retired;
+          if (i == 0) ++coverage->retire_batches;
+        }
         warp_it->second.next_retire_dispatch_id++;
       }
     }
@@ -936,11 +965,12 @@ void gvm_t::stepRef() {
     }
 
     if (item.barrier_included && item.barrier_retry) {
+      if (coverage) ++coverage->barrier_retries;
       gvmref_step_return_info_t gvmref_step_return_info;
       auto& cur_insn = warp_it->second.insns[warp_it->second.next_retire_dispatch_id];
       if (cur_insn.extended) {
         logger->error("GVM INTERNAL error: barrier insn should not be extended");
-        assert(0);
+        assert((finishCoverage("internal_assert"), false));
       }
 
       // 确认 DUT 与 REF 的 PC 一致
@@ -948,7 +978,9 @@ void gvm_t::stepRef() {
       next_gvmref_pc = gvmref_get_next_pc(item.software_wg_id, item.software_warp_id);
       uint32_t next_dut_pc;
       next_dut_pc = cur_insn.pc;
+      if (coverage) ++coverage->pc_checks;
       if (next_dut_pc != next_gvmref_pc) {
+        if (coverage) ++coverage->pc_mismatches;
         setFatalMismatch(
             fmt::format(
                 "PC mismatch while retry barrier sm_id={}, hw_warp_id={}, sw_wg={}, sw_warp={}, dut_next_pc=0x{:08x}, ref_next_pc=0x{:08x}",
@@ -977,9 +1009,13 @@ void gvm_t::stepRef() {
 
       if (cur_insn.single_insn_cmp.care) {
         logger->error("GVM INTERNAL error: barrier insn should not enter single-insn-cmp");
-        assert(0);
+        assert((finishCoverage("internal_assert"), false));
       }
       cur_insn.retired = true;
+      if (coverage) {
+        ++coverage->opcode(cur_insn.insn).retired;
+        if (item.retire_cnt == 1) ++coverage->retire_batches;
+      }
       warp_it->second.next_retire_dispatch_id++;
     }
   }
@@ -1105,6 +1141,7 @@ int gvm_t::doSingleInsnCmp() {
             }
           }
           if (insnIt->second.single_insn_cmp.cmp_pass != 0) {
+            if (coverage) coverage->opcode(insnIt->second.insn).compared(insnIt->second.single_insn_cmp.cmp_pass);
             it = warp.pending_single_insn_cmp_dispatch_ids.erase(it);
             continue;
           }

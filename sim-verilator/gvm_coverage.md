@@ -1,0 +1,78 @@
+# GVM 动态指令覆盖统计
+
+适用于 `gvm-with-cache` 和 `gvm-no-cache`。一条统计记录覆盖一个 GVM 实例的生命周期，可能包含多个 kernel。记录单位为一个 warp 的一条动态指令。不同 lane、重复出现的 PC、扩展前缀和 barrier 重试分别按下文处理。
+
+## 启用和读取
+
+重新构建并选用对应的 GVM 库后，在启动进程前设置环境变量。示例中的函数接收测例可执行文件及其参数。
+
+```bash
+run_metered() {
+    local run_dir
+    run_dir=$(mktemp -d "$PWD/gvm-run.XXXXXXXX") || return 1
+    printf 'GVM coverage file %s\n' "$run_dir/coverage.jsonl"
+    VENTUS_GVM_COVERAGE="$run_dir/coverage.jsonl" "$@"
+}
+```
+
+未设置或值为空时关闭。每个 GVM 实例在创建时读取一次变量。开启后分配固定 128 个桶，按操作码低 7 位直接索引，每个桶使用 64 位计数。内存用量与运行指令总数无关。退休、比较、REF 步进等原有路径增加了开关检查，关闭时不会分配计数桶、扫描结束 warp 或进行统计文件读写。开启时仅在导出阶段序列化 JSON。
+
+输出文件采用追加模式，建议使用绝对路径并给每个进程或用例单独分配新文件，先创建父目录。每个实例至多写一行 JSON。文件打开或写入失败会在标准错误输出 `GVM coverage` 诊断，保留原仿真退出行为。采集器应检查文件存在性、JSON 有效性、行数、`event`、仿真退出码和原日志。
+
+## 字段与统计口径
+
+`schema` 为 `ventus.gvm.coverage`，`version` 为 1。`backend` 标识构建时的后端，`pid` 标识创建实例的进程。快照 fork 出来的子进程不会重复导出父进程计数。
+
+| 顶层字段 | 含义 |
+| --- | --- |
+| `dispatch_events` | 进入派发处理循环并完成分类的事件总数，等于 `totals.tracked + endprg + no_warp + duplicate_dispatch` |
+| `endprg`、`no_warp`、`duplicate_dispatch` | 未入 ROB 的三类派发。前者特指已移除 warp 的 ENDPRG，第二类是其余无活动 warp 的派发，第三类是同一 warp 的重复 ID |
+| `retire_batches` | 至少实际退休一条指令的每 warp 批次。一次批次跨 barrier 两阶段仍记一次，只等待并重试的批次记零次 |
+| `barrier_retries` | 进入第二阶段重试的次数，含重试后仍等待的情况 |
+| `ref_calls`、`ref_executed` | REF 返回次数及其中 `insn_executed` 非零的次数，含扩展前缀和重试 |
+| `pc_checks`、`pc_mismatches` | 主步进及 barrier 重试前的 PC 核对次数与失配次数。扩展前缀不单独核对 |
+| `ref_no_result` | 需要逐条比较，但 REF 没有返回 XREG/VREG 结果的次数。后续若以合法 DUT 类型进入比较，将由现有比较器按类型不匹配判为失败 |
+| `fp_repair_calls` | 浮点容差路径调用 REF 向量修复接口的次数，计一次接口调用，不区分 lane 或返回码 |
+| `totals`、`by_opcode` | 所有已入 ROB 指令合计和非空桶。桶的 JSON 键为十进制字符串 `str(insn & 0x7f)`，例如 0x57 对应 `"87"`。同一操作码可对应多个助记符 |
+
+每个桶与 `totals` 具有相同的字段。只在加入 ROB、实际退休和比较得出终态时分别计数。相同 PC 的多次派发单独计数，多个 lane 同时报错只记一次比较失败，一条扩展指令只计一个 ROB 条目。
+
+| 桶内字段 | 含义 |
+| --- | --- |
+| `tracked`、`rgis` | 实际入 ROB 的动态指令数，及其中影响退休边界的指令数 |
+| `pics` | 应用本后端特例后实际进入逐条比较队列的指令数 |
+| `skipped` | 未进入上述队列的指令，包括 `skipped_x0`、`skipped_mstatus` 和 `skipped_other`，按此顺序互斥分类 |
+| `passed`、`failed` | 在 `doSingleInsnCmp` 中实际得到 1 和 −1 的次数。未入队指令的预设 1 不计入通过 |
+| `compared`、`unknown`、`pending` | 通过与失败之和、无法给出比较结论的终态（当前 −2）、尚无终态的已选指令 |
+| `retired`、`unretired` | 按 `retired=true` 的实际置位计数，及未退休的指令数。已退休向量仍可能等待 DUT 写回 |
+| `discarded_pending`、`discarded_unretired` | ENDPRG 移除 warp 时仍等待比较、仍未退休的指令数。分别是 `pending`、`unretired` 的子集，二者可能重叠 |
+
+```text
+tracked = rgis + 非 RGIS 指令数
+tracked = retired + unretired = pics + skipped
+skipped = skipped_x0 + skipped_mstatus + skipped_other
+pics = compared + unknown + pending
+compared = passed + failed
+```
+
+建议报告实际比较覆盖率 `compared / tracked`、PICS 完成率 `compared / pics`、退休率 `retired / tracked`，同时保留计数分子和分母。分母为零时记为空值。跨实例先合并计数再求比值。若分析所有派发事件，可另报 `tracked / dispatch_events`。失配也表示比较动作已执行，评估正确性需另看 `failed` 和错误日志。
+
+## 导出时机与局限
+
+- `event=finish` 表示仿真器收尾，仍可能有比较失败或未完成。其他常规收尾标记为 `sim_error`、`timeout` 或 `interrupted`。未显式销毁的实例可由退出清理回调标为 `process_exit`，单独销毁计数器可标为 `destroyed`。
+- `setFatalMismatch` 在调用 `abort()` 前导出 `fatal_mismatch` 和原始错误文本 `detail`。Core 内现有断言触发前导出 `internal_assert`，编译时通过 `NDEBUG` 关闭断言则不触发该路径。未安装新信号处理器。进程被 SIGKILL、段错误、Core 以外的断言或断电强制终止时，文件可能缺失或不完整。
+- 结果描述当前实现实际执行的检查。两个后端保留各自策略。带缓存的标量名单包括 ORI、ANDI，并对 mstatus 排除逐条比较。无缓存当前缺少这两种标量指令，也没有该 mstatus 排除。不能直接把后端差异归因于缓存。
+- 当前 `doRetireCmp` 已停用，退休数不代表整堆寄存器核对次数。现有 VREG 比较条件没有核对目标寄存器编号，掩码为空的向量也可能得到通过结论。`failed` 只表示已结论的逐指令比较失败，不包括所有写回元数据、同步、调度或 PC 错误。
+- 本指标描述给定工作负载中的动态检查行为，不能据此推算整个 ISA 覆盖率或硬件故障检出率。
+
+## 轻量回归
+
+从 gpgpu 仓库根目录运行以下命令，依赖系统 C++20、libspdlog、libfmt、nlohmann-json 和相邻的 spike/gvmref 头文件。测试使用真实 GVM 两套 C++ Core 和脚本化 REF 响应，通过 DPI 全局缓冲注入合成事件，无需编译整个 RTL。
+
+```bash
+python3 sim-verilator/tests/test_gvm_coverage.py -v
+GVM_TEST_CXXFLAGS='-O1 -g0 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie' \
+  python3 sim-verilator/tests/test_gvm_coverage.py -v
+```
+
+若使用独立克隆，可令 `GVM_REF_INCLUDE_DIR` 指向 ventus-env 的 `spike/gvmref` 目录。无缓存 Core 本身仍采用原有的相对头文件路径。

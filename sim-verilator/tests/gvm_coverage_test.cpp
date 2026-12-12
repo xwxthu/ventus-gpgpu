@@ -1,0 +1,154 @@
+// Drive the actual GVM ROB, retirement and comparison code with scripted DPI events and REF replies.
+#include "gvm.hpp"
+#include "ventus_rtlsim.h"
+
+#include <cassert>
+#include <deque>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+
+constexpr uint32_t ADDI = 0x00100093, X0 = 0x13, VADD = 0xd7, VFADD = 0x10d7;
+constexpr uint32_t BAR = 0x0400400b, END = 0x400b, STORE = 0x23, CSR = 0x300020f3, ORI = 0x6093;
+constexpr uint32_t BASE = 0x1000;
+static uint32_t next_pc = BASE;
+
+struct Reply {
+    uint32_t insn;
+    gvmref_insn_type type = DONT_CARE;
+    uint32_t value = 1;
+    bool stall = false;
+};
+static std::deque<Reply> replies;
+
+extern "C" {
+int ventus_rtlsim_get_parameter(const char*, uint32_t* value) {
+    *value = 1;
+    return 0;
+}
+int gvmref_set_warp_xreg(uint32_t, uint32_t, uint32_t, gvmref_warp_xreg_t) { return 0; }
+int gvmref_set_warp_vreg(uint32_t, uint32_t, uint32_t, const gvmref_warp_vreg_t&) { return 0; }
+int gvmref_set_warp_single_vreg(uint32_t, uint32_t, const gvmref_warp_single_vreg_t&) { return 0; }
+int gvmref_bind_workgroup_slot(uint32_t, uint32_t) { return 0; }
+int gvmref_bind_workgroup_lds_base(uint32_t, uint64_t) { return 0; }
+uint32_t gvmref_get_next_pc(uint32_t, uint32_t) { return next_pc; }
+void gvmref_step(uint32_t, uint32_t, gvmref_step_return_info_t* ret) {
+    assert(!replies.empty());
+    const auto reply = replies.front();
+    replies.pop_front();
+    *ret = {};
+    if (reply.insn == 0)
+        return; // No target instruction this step.
+    ret->insn_executed = 1;
+    ret->insn = reply.insn;
+    ret->insn_result.insn_type = reply.type;
+    ret->insn_result.xreg_result = { reply.value, 1 };
+    ret->insn_result.vreg_result = { { reply.value, reply.value }, 1, 3 };
+    if (!reply.stall)
+        next_pc += 4;
+}
+}
+
+static void dispatch(uint32_t id, uint32_t insn, bool extended = false) {
+    g_insn_dispatch_data.push_back({ 0, 0, BASE + id * 4, insn, id, extended });
+}
+
+static void scalar(uint32_t id, uint32_t insn, uint32_t value = 1) {
+    g_xreg_wb_data.push_back({ 0, value, true, (insn >> 7) & 31, 0, BASE + id * 4, insn, id });
+}
+
+static void vector_wb(uint32_t id, uint32_t insn, uint32_t value) {
+    g_vreg_wb_data[{ 0, 0, id }] = { 0, { value, value }, true, 1, 0, BASE + id * 4, insn, id, { true, true } };
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    const std::string scenario(argv[1]);
+    gvm_t core;
+    core.logger = std::make_shared<spdlog::logger>("test");
+    auto tick = [&]() {
+        core.getDut();
+        const int status = core.gvmStep();
+        assert(status == 0);
+    };
+    g_sgprUsage = g_vgprUsage = 1;
+    g_cta2warp_data.push_back({ 0, 0, 0, 0, 0, 0, 0, 0, 2 });
+    g_warp_xreg_init_data.push_back({ 0, 0, { 0 } });
+    g_warp_vreg_init_data.push_back({ 0, 0, { { 0, 0 } } });
+    tick();
+    if (scenario == "mixed") {
+        uint32_t id = 0;
+        for (auto insn : { ADDI, X0, VADD, VADD, VADD, VFADD, ADDI, ADDI, STORE, ADDI, ADDI })
+            dispatch(id++, insn);
+        scalar(9, ADDI);
+        tick(); // Out-of-order completion, no retirement yet.
+        scalar(0, ADDI);
+        scalar(1, X0);
+        vector_wb(3, VADD, 2); // Both lanes fail, count just one instruction.
+        vector_wb(5, VFADD, 0x3f800001);
+        scalar(6, ADDI, 2);
+        scalar(7, ADDI);
+        replies = { { ADDI, XREG }, { X0 },
+                    { VADD, VREG }, { VADD, VREG },
+                    { VADD, VREG }, { VFADD, VREG, 0x3f800000 },
+                    { ADDI, XREG }, { ADDI, DONT_CARE },
+                    { STORE },      { ADDI, XREG } };
+        tick();
+        vector_wb(2, VADD, 1); // DUT completes after retirement.
+        tick();
+        dispatch(11, END); // Drop one retired VADD and one unretired ADDI, both pending.
+        tick();
+        dispatch(12, ADDI); // No active warp.
+        tick();
+    } else if (scenario == "barrier") {
+        dispatch(0, X0);
+        scalar(0, X0);
+        dispatch(1, BAR);
+        g_bar_done_data.push_back({ 0, 0, BASE + 4, BAR, 1 });
+        Reply wait { BAR, DONT_CARE, 0, true };
+        replies = { { X0 }, wait, wait, wait, { BAR } };
+        tick();
+        tick();
+    } else if (scenario == "extended") {
+        dispatch(0, ADDI, true);
+        scalar(0, ADDI);
+        next_pc -= 4;
+        replies = { { 0x1 }, { 0 }, { ADDI, XREG } };
+        tick();
+    } else if (scenario == "policy") {
+        dispatch(0, CSR);
+        dispatch(1, ORI);
+        dispatch(2, ADDI);
+        scalar(0, CSR, 2);
+        scalar(1, ORI);
+        scalar(2, ADDI);
+        replies = { { CSR, XREG }, { ORI, XREG }, { ADDI, XREG } };
+        tick();
+    } else if (scenario == "fatal") {
+        dispatch(0, ADDI);
+        scalar(0, ADDI);
+        next_pc += 4;
+        tick();
+        return 1;
+    } else if (scenario == "duplicate") {
+        dispatch(0, ADDI);
+        dispatch(0, ADDI);
+        tick();
+        return 1;
+    } else if (scenario == "fork") {
+        const auto child = fork();
+        assert(child >= 0);
+        if (!child) {
+            core.finishCoverage("snapshot");
+            _exit(0);
+        }
+        int status;
+        const auto result = waitpid(child, &status, 0);
+        assert(result == child && status == 0);
+    } else if (scenario != "empty") {
+        return 2;
+    }
+    assert(replies.empty());
+    core.finishCoverage("finish");
+    core.finishCoverage("duplicate_flush");
+}

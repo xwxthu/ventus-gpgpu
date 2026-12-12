@@ -50,6 +50,9 @@ static uint32_t rtl_parameter_u32(const char* name) {
 //  in this case, a .fst.hier file appears.
 static void cleanup() {
     for (auto* sim : g_instances) {
+#ifdef ENABLE_GVM
+        sim->gvm.finishCoverage("process_exit");
+#endif
         if (sim->tfp)
             sim->tfp->close(); // save waveform to file
         // No need to delete tfp, the process is exiting
@@ -613,6 +616,15 @@ void ventus_rtlsim_t::destructor(bool snapshot_rollback_forcing) {
     uint64_t sim_end_time = contextp->time();
     bool need_rollback
         = snapshot_rollback_forcing || step_status.error || contextp->gotError() || contextp->gotFinish();
+
+#ifdef ENABLE_GVM
+    const char* event = need_rollback ? "sim_error" : "finish";
+    if (step_status.time_exceed)
+        event = "timeout";
+    if (g_interrupt || g_aborted)
+        event = "interrupted";
+    gvm.finishCoverage(event);
+#endif
 
     // prints simulation result
     if (config.snapshot.enable && snapshots.is_child) { // This is the forked snapshot process
