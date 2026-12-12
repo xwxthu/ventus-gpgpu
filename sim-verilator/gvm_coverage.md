@@ -90,3 +90,20 @@ GVM_TEST_CXXFLAGS='-O1 -g0 -fsanitize=address,undefined -fno-sanitize-recover=al
 - 设置 `VENTUS_GVM_COVERAGE` 后，JSONL 额外导出 `store_enabled`、`store_selected`、`store_compared`、`store_failed`、`store_pending` 和 `store_protocol_errors`。`store_pending = store_selected - store_compared`。失败数属于已比较数。身份不匹配、重复、无对应 SW 和异类完成事件单列协议错误。正常收尾仍未核验完毕时输出 `GVM ERROR[STORE_PENDING]`。判定完整通过需检查待比较数、失败数、协议错误数都为零，并核对选择数符合工作负载预期。单条失配沿用原先记录错误后继续的行为。
 - 范围仅到 LSU 的请求边界。地址依据实际请求的字偏移拼接，丢弃了原有效地址低两位。共享内存按当前 LDS 基址和索引恢复。未覆盖未对齐访问、字节或半字 Store、向量写、原子指令、缓存内部更新、最终可见性或独立的目标端口校验。
 - 关闭时仍有随 GVM 生成的探针、对 SW 的 DPI 调用与空容器开销，关闭的 C++ 回调立即返回。没有为每条非 SW 指令分配数据记录。
+
+## 可选终止边界及向量统计
+
+`VENTUS_GVM_DRAIN=1` 将 ENDPRG 作为停止接收本线程束新记录的边界。默认关闭，以便独立复验旧行为。与 Store 开关相互独立，在未启用覆盖输出时也能生效。测试范围限定在每拍每硬件线程束至多派发一条指令、序号连续且不回绕的版本。
+
+收到 ENDPRG 后，已有 ROB 仍可接收该拍或后续拍的写回与 Store 请求。前缀扫描碰到未完成的 RGIS 或屏障时继续遵守原约束。只有正常扫描至末尾时，额外纳入没有下一条 RGIS 的剩余后缀。在每条记录都已退休且比较有终态或已跳过后，才释放线程束与映射。ENDPRG 本身不入 ROB，不宣称检查其效果。此机制处理的是结束时的信息丢失，不能替代内存完成确认或死锁检测。
+
+| 新增字段 | 单位与含义 |
+| --- | --- |
+| `drain_enabled` | 进程是否启用终止边界 |
+| `drain_started`、`drain_completed`、`drain_pending` | 首次收到有效 ENDPRG 的线程束、完成释放的线程束、前两者之差 |
+| `drain_retired` | 从 ENDPRG 所在拍起才退休的指令，包含原本会等待的 SW，不能直接当作新增比较数 |
+| `vreg_active_lanes` | 两端均就绪且 DUT 为向量写回的已选指令中，DUT 掩码为真的线程数之和 |
+| `vreg_compared_lanes`、`vreg_failed_lanes` | 两端类型、目的号和掩码均一致时实际核对的数值对及其中不满足判据的数量 |
+| `vreg_repaired_lanes` | 容差内同步前确实存在位差异的活动线程数。已同步的值仍参加逐项比较 |
+
+完成不保证通过。须同时核对失败数、未知数、跳过数、未退休与待比较计数、PC、Store 及错误日志。只要尚有活动线程束，正常退出时另发出 `GVM WARN[DRAIN_PENDING]`。未收到 ENDPRG 的线程束也会发出此警告，但不在 `drain_started` 分母。缺失完成事件且硬件先行复用槽位时，触发原有重复分配检查，不能将此前的数据归到新线程束。测试覆盖末尾向量、迟到写回、同拍 ENDPRG 和标量写回、槽位复用、缺失事件及多个错误 lane 仅计一次指令失败。

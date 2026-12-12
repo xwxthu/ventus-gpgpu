@@ -41,10 +41,13 @@ class CoverageTests(unittest.TestCase):
                 check=True,
             )
 
-    def run_case(self, backend, scenario, output, code=0, store=False):
+    def run_case(self, backend, scenario, output, code=0, store=False, drain=False):
         env = os.environ.copy()
         env.pop(ENV, None)
         env.pop("VENTUS_GVM_STORE", None)
+        env.pop("VENTUS_GVM_DRAIN", None)
+        if drain:
+            env["VENTUS_GVM_DRAIN"] = "1"
         if store:
             env["VENTUS_GVM_STORE"] = "1"
         if output is not None:
@@ -99,6 +102,24 @@ class CoverageTests(unittest.TestCase):
                               discarded_pending=2, discarded_unretired=1)
             self.check_counts(row["by_opcode"]["87"], tracked=4, retired=4, passed=2, failed=1, pending=1)
 
+    def test_terminal_drain(self):
+        for backend in BACKENDS:
+            for case in ("ok", "bad", "missing"):
+                with self.subTest(backend=backend, case=case):
+                    path = self.work / f"{backend}-drain-{case}.jsonl"
+                    proc = self.run_case(backend, "drain_" + case, path, drain=True)
+                    row = json.loads(path.read_text())
+                    missing, bad = int(case == "missing"), int(case == "bad")
+                    self.check_counts(row, drain_enabled=True, drain_started=2-missing,
+                                      drain_completed=2-2*missing, drain_pending=missing,
+                                      drain_retired=4-missing, endprg=2-missing,
+                                      vreg_active_lanes=2-2*missing, vreg_compared_lanes=2-2*missing,
+                                      vreg_failed_lanes=2*bad)
+                    self.check_counts(row["totals"], tracked=4-missing, retired=4-missing,
+                                      pending=missing, discarded_pending=0, compared=3-2*missing, failed=bad)
+                    self.assertEqual("DRAIN_PENDING" in proc.stderr, bool(missing))
+                    self.run_case(backend, "drain_" + case, None, drain=True)
+
     def test_barrier(self):
         for backend in BACKENDS:
             row = self.summary(backend, "barrier")
@@ -118,7 +139,10 @@ class CoverageTests(unittest.TestCase):
                     row = self.summary(backend, "vreg_" + case)
                     match = case in ("ext_match", "fp_partial")
                     self.check_counts(row["totals"], pics=1, passed=int(match), failed=int(not match))
-                    self.check_counts(row, fp_repair_calls=int(case == "fp_partial"))
+                    self.check_counts(row, fp_repair_calls=int(case == "fp_partial"),
+                                      vreg_repaired_lanes=int(case == "fp_partial"),
+                                      vreg_active_lanes=1 if case in ("fp_partial", "fp_mask") else 2,
+                                      vreg_compared_lanes=1 if case == "fp_partial" else 2 * int(match))
 
     def test_no_vector_write(self):
         for backend in BACKENDS:

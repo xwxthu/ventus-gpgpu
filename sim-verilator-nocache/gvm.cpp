@@ -208,6 +208,14 @@ static std::string mask_to_string(const std::array<bool, 32>& mask, size_t n) {
 
 void gvm_t::finishCoverage(const char* event) noexcept {
   if (coverage) coverage->finish(event);
+  if (gvm_coverage_t::drainEnabled() && std::strcmp(event, "finish") == 0) {
+    for (const auto& [key, warp] : dut_active_warps) {
+      std::fprintf(stderr,
+          "GVM WARN[DRAIN_PENDING]: sm_id=%u hw_warp_id=%u endprg=%u entries=%zu pending_regs=%zu pending_stores=%zu next_id=%u\n",
+          warp.sm_id, warp.hardware_warp_id, unsigned(warp.end_dispatched), warp.insns.size(),
+          warp.pending_single_insn_cmp_dispatch_ids.size(), warp.stores.size(), warp.next_retire_dispatch_id);
+    }
+  }
   if (gvm_store::enabled() && std::strcmp(event, "finish") == 0) {
     for (const auto& [key, warp] : dut_active_warps) {
       if (!warp.stores.empty()) {
@@ -293,13 +301,13 @@ void gvm_t::getDutWarpFinish() {
             item.sm_id, item.hardware_warp_id
         );
       } else {
-        if (!warp->stores.empty()) {
-          warp->draining_stores = true;
+        if (gvm_coverage_t::drainEnabled() || !warp->stores.empty()) {
+          if (coverage && !warp->end_dispatched && gvm_coverage_t::drainEnabled()) ++coverage->drain_started;
+          warp->end_dispatched = true;
         } else {
           releaseWarp(warp);
         }
       }
-      // 这里最好把对应的 ref warp 跑到头
     }
   }
 }
@@ -362,7 +370,7 @@ void gvm_t::getDutInsnDispatch() {
     d.dispatch_id = item.dispatch_id;
 
     auto* warp = findWarpByHw(item.sm_id, item.hardware_warp_id);
-    if (warp != nullptr && !warp->draining_stores) {
+    if (warp != nullptr && !warp->end_dispatched) {
       if (warp->insns.find(d.dispatch_id) != warp->insns.end()) {
         if (coverage) ++coverage->duplicate_dispatch;
         logger->error(
@@ -767,6 +775,11 @@ void gvm_t::checkRetire() {
         break;
       }
     }
+    // ENDPRG closes admission. Only when we exhausted this ROB without
+    // hitting a barrier or an unfinished gate is the trailing non-RGIS
+    // suffix eligible. Its pending vector results still require real WB.
+    if (warp.second.end_dispatched && it == warp.second.insns.end() && gvm_coverage_t::drainEnabled())
+      final_cnt += temp_retire_cnt;
     // Only skip a blocking instruction or a barrier. An exhausted prefix is already at end().
     if (it != warp.second.insns.end()) {
       ++it;
@@ -799,7 +812,7 @@ void gvm_t::checkRetire() {
     r.barrier_retry = false;
     retire_info.warp_retire_cnt.push_back(r);
 
-    logger->debug(fmt::format("GVM retire message from gvm_t::checkRetire()"));
+    logger->debug("GVM retire message from gvm_t::checkRetire()");
 
     // 打印 retire log（遍历最终 retire 的那一段）
     auto print_it = insn_it_begin;
@@ -967,7 +980,10 @@ void gvm_t::stepRef() {
                 auto& ref = cur_insn.single_insn_cmp.ref_result.vreg_result;
                 const auto& dut = cur_insn.single_insn_cmp.dut_result.vreg_result;
                 for (uint32_t i = 0; i < warp_it->second.num_thread; ++i) {
-                  if (dut.mask[i]) ref.rd[i] = dut.rd[i];
+                  if (dut.mask[i]) {
+                    if (coverage && ref.rd[i] != dut.rd[i]) ++coverage->vreg_repaired_lanes;
+                    ref.rd[i] = dut.rd[i];
+                  }
                 }
                 gvmref_warp_single_vreg_t fix_data;
                 fix_data.reg_idx = ref.reg_idx;
@@ -992,6 +1008,7 @@ void gvm_t::stepRef() {
         cur_insn.retired = true;
         if (coverage) {
           ++coverage->opcode(cur_insn.insn).retired;
+          coverage->drain_retired += warp_it->second.end_dispatched && gvm_coverage_t::drainEnabled();
           if (i == 0) ++coverage->retire_batches;
         }
         warp_it->second.next_retire_dispatch_id++;
@@ -1056,6 +1073,7 @@ void gvm_t::stepRef() {
       cur_insn.retired = true;
       if (coverage) {
         ++coverage->opcode(cur_insn.insn).retired;
+        coverage->drain_retired += warp_it->second.end_dispatched && gvm_coverage_t::drainEnabled();
         if (item.retire_cnt == 1) ++coverage->retire_batches;
       }
       warp_it->second.next_retire_dispatch_id++;
@@ -1111,6 +1129,8 @@ int gvm_t::doSingleInsnCmp() {
               auto& cmp = insnIt->second.single_insn_cmp;
               const auto& dut = cmp.dut_result.vreg_result;
               const auto& ref = cmp.ref_result.vreg_result;
+              if (coverage)
+                coverage->vreg_active_lanes += std::count(dut.mask.begin(), dut.mask.end(), true);
               if (std::none_of(dut.mask.begin(), dut.mask.end(), [](bool active) { return active; })
                   && (cmp.ref_result.insn_type == InsnType::DONT_CARE
                       || (cmp.ref_result.insn_type == InsnType::VREG && dut.mask == ref.mask))) {
@@ -1141,10 +1161,12 @@ int gvm_t::doSingleInsnCmp() {
                 bool is_fp32 = isInsnCareCached(insnIt->second.insn, fp32_vreg_insns, fp32_vreg_cache);
                 for (uint32_t i = 0; i < warp.num_thread; i++) {
                   if (insnIt->second.single_insn_cmp.dut_result.vreg_result.mask[i]) {
+                    if (coverage) ++coverage->vreg_compared_lanes;
                     if (is_fp32) {
                       float dut_value = std::bit_cast<float>(dut.rd[i]);
                       float ref_value = std::bit_cast<float>(ref.rd[i]);
                       if (!gvm_compare::fp32_matches(dut.rd[i], ref.rd[i], fp32_atol, fp32_rtol)) {
+                        if (coverage) ++coverage->vreg_failed_lanes;
                         logger->error(fmt::format(
                           "GVM ERROR[VREG_FP32]: DUT and REF vreg-float mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "
                           "vreg_idx {}, vec_element_idx {}, DUT value: {}, REF value: {}",
@@ -1158,6 +1180,7 @@ int gvm_t::doSingleInsnCmp() {
                     } else {
                       if (insnIt->second.single_insn_cmp.dut_result.vreg_result.rd[i]
                         != insnIt->second.single_insn_cmp.ref_result.vreg_result.rd[i]) {
+                        if (coverage) ++coverage->vreg_failed_lanes;
                         logger->error(fmt::format(
                           "GVM ERROR[VREG]: DUT and REF vreg mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "
                           "vreg_idx {}, vec_element_idx {}, DUT value: 0x{:08x}, REF value: 0x{:08x}",
@@ -1204,7 +1227,7 @@ int gvm_t::doRetireCmp() {
 void gvm_t::clearInsnItem() {
   for (auto it = dut_active_warps.begin(); it != dut_active_warps.end();) {
     auto& warp = *it++;
-    if (warp.second.draining_stores && warp.second.stores.empty()) {
+    if (warp.second.end_dispatched && !gvm_coverage_t::drainEnabled() && warp.second.stores.empty()) {
       releaseWarp(&warp.second);
       continue;
     }
@@ -1217,6 +1240,10 @@ void gvm_t::clearInsnItem() {
       else {
         break;
       }
+    }
+    if (warp.second.end_dispatched && gvm_coverage_t::drainEnabled() && warp.second.insns.empty()) {
+      if (coverage) ++coverage->drain_completed;
+      releaseWarp(&warp.second);
     }
   }
 }

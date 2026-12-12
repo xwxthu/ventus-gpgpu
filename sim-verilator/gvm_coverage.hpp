@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <sys/types.h>
@@ -42,6 +43,23 @@ struct gvm_coverage_t {
         }
     };
 
+    // A terminal boundary may retire the trailing non-RGIS suffix. Keep it
+    // separate from the SW switch, and active even without a coverage sink.
+    static bool drainEnabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("VENTUS_GVM_DRAIN");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    uint64_t drain_started = 0;
+    uint64_t drain_completed = 0;
+    uint64_t drain_retired = 0;
+    uint64_t vreg_active_lanes = 0;
+    uint64_t vreg_compared_lanes = 0;
+    uint64_t vreg_failed_lanes = 0;
+    uint64_t vreg_repaired_lanes = 0;
     uint64_t endprg = 0;
     uint64_t no_warp = 0;
     uint64_t duplicate_dispatch = 0;

@@ -106,6 +106,34 @@ int main(int argc, char** argv) {
         tick();
         dispatch(12, ADDI); // No active warp.
         tick();
+    } else if (scenario.starts_with("drain_")) {
+        dispatch(0, ADDI);
+        dispatch(1, VADD);
+        dispatch(2, STORE);
+        tick();
+        dispatch(3, END);
+        tick(); // An unfinished scalar must still block the whole suffix.
+        assert(next_pc == BASE);
+        replies = { { ADDI, XREG }, { VADD, VREG }, { STORE } };
+        scalar(0, ADDI);
+        tick(); // Step the suffix. VADD has no writeback yet.
+        assert(next_pc == BASE + 12);
+        if (scenario != "drain_missing") {
+            vector_wb(1, VADD, scenario == "drain_bad" ? 2 : 1);
+            tick();
+            // Reuse the hardware slot with a different software group.
+            g_cta2warp_data.push_back({ 1, 0, 0, 0, 0, 0, 0, 0, 2 });
+            g_warp_xreg_init_data.push_back({ 0, 0, { 0 } });
+            g_warp_vreg_init_data.push_back({ 0, 0, { { 0, 0 } } });
+            tick();
+            dispatch(4, ADDI);
+            tick();
+            dispatch(5, END);
+            next_pc += 4;
+            replies = { { ADDI, XREG } };
+            scalar(4, ADDI);
+            tick(); // WB and ENDPRG in one cycle.
+        }
     } else if (scenario == "barrier") {
         dispatch(0, X0);
         scalar(0, X0);

@@ -78,7 +78,7 @@ struct dut_active_warp_t {
   std::unordered_set<uint32_t> pending_single_insn_cmp_dispatch_ids;
   // Allocate store effects only for selected SWs. An endprg can reach dispatch before the LSU fires.
   std::map<uint32_t, gvm_store::request_t> stores;
-  bool draining_stores = false;
+  bool end_dispatched = false; // Stop admitting instructions, keep late completions.
   uint32_t base_dispatch_id; // 本 warp 的首条指令的 dispatch_id
   uint32_t next_retire_dispatch_id; // 下一条应当被 retire 的指令的 id
   bool base_dispatch_id_set; // 是否设置了 base_dispatch_id，初始为 0
