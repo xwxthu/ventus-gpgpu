@@ -100,6 +100,25 @@ class CoverageTests(unittest.TestCase):
             self.check_counts(row, pc_checks=1, ref_calls=3, ref_executed=2, retire_batches=1)
             self.check_counts(row["totals"], tracked=1, passed=1, retired=1)
 
+    def test_vector_target_and_repair(self):
+        for backend in BACKENDS:
+            for case in ("wrong", "ext_wrong", "ext_match", "fp_wrong", "fp_mask", "fp_partial"):
+                with self.subTest(backend=backend, case=case):
+                    row = self.summary(backend, "vreg_" + case)
+                    match = case in ("ext_match", "fp_partial")
+                    self.check_counts(row["totals"], pics=1, passed=int(match), failed=int(not match))
+                    self.check_counts(row, fp_repair_calls=int(case == "fp_partial"))
+
+    def test_no_vector_write(self):
+        for backend in BACKENDS:
+            for case in ("no_ref", "empty_no_ref", "empty"):
+                with self.subTest(backend=backend, case=case):
+                    row = self.summary(backend, "vreg_" + case)
+                    active = case == "no_ref"
+                    self.check_counts(row["totals"], pics=1, passed=0, failed=int(active),
+                                      unknown=int(not active), pending=0)
+                    self.check_counts(row, ref_no_result=int(case != "empty"))
+
     def test_existing_policy_differences(self):
         cached = self.summary("gvm-with-cache", "policy")
         uncached = self.summary("gvm-no-cache", "policy")

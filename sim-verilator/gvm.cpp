@@ -1,5 +1,7 @@
 // GVM 核心类的实现
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -778,6 +780,12 @@ void gvm_t::checkRetire() {
 }
 
 
+// Both writeback.reg_idxw and Spike's commit log carry the logical register
+// number including regext. The physical VGPR allocation base is unrelated.
+static bool same_vreg_target(const vreg_result_t& dut, const vreg_result_t& ref) {
+  return dut.reg_idx == ref.reg_idx && dut.mask == ref.mask;
+}
+
 void gvm_t::stepRef() {
   auto step_ref_until_insn = [&](uint32_t software_wg_id, uint32_t software_warp_id,
                                  gvmref_step_return_info_t* ret) -> bool {
@@ -872,7 +880,6 @@ void gvm_t::stepRef() {
                   "GVM INTERNAL error: duplicate REF XREG result on dispatch_id={}", cur_insn.dispatch_id
               );
             }
-            cur_insn.single_insn_cmp.ref_done = 1;
             cur_insn.single_insn_cmp.ref_result.insn_type = InsnType::XREG;
             cur_insn.single_insn_cmp.ref_result.xreg_result.rd =
               gvmref_step_return_info.insn_result.xreg_result.rd;
@@ -885,7 +892,6 @@ void gvm_t::stepRef() {
                   "GVM INTERNAL error: duplicate REF VREG result on dispatch_id={}", cur_insn.dispatch_id
               );
             }
-            cur_insn.single_insn_cmp.ref_done = 1;
             cur_insn.single_insn_cmp.ref_result.insn_type = InsnType::VREG;
             cur_insn.single_insn_cmp.ref_result.vreg_result.rd =
               gvmref_step_return_info.insn_result.vreg_result.rd;
@@ -897,7 +903,10 @@ void gvm_t::stepRef() {
             // 浮点指令结果即时修正：若 DUT/REF 有 bit 差异但误差在容差内，将 DUT 的值覆写到 REF
             // 这样后续的分支指令看到相同的寄存器值，避免因微小浮点差异导致分支方向不同
             if (cur_insn.single_insn_cmp.dut_done
-                && isInsnCareCached(cur_insn.insn, fp32_vreg_insns, fp32_vreg_cache)) {
+                && cur_insn.single_insn_cmp.dut_result.insn_type == InsnType::VREG
+                && isInsnCareCached(cur_insn.insn, fp32_vreg_insns, fp32_vreg_cache)
+                && same_vreg_target(cur_insn.single_insn_cmp.dut_result.vreg_result,
+                                    cur_insn.single_insn_cmp.ref_result.vreg_result)) {
               bool need_fix = false;
               bool has_real_error = false;
               for (uint32_t i = 0; i < warp_it->second.num_thread; i++) {
@@ -905,8 +914,8 @@ void gvm_t::stepRef() {
                   uint32_t dut_rd = cur_insn.single_insn_cmp.dut_result.vreg_result.rd[i];
                   uint32_t ref_rd = cur_insn.single_insn_cmp.ref_result.vreg_result.rd[i];
                   if (dut_rd != ref_rd) {
-                    float dut_val = *reinterpret_cast<float*>(&dut_rd);
-                    float ref_val = *reinterpret_cast<float*>(&ref_rd);
+                    float dut_val = std::bit_cast<float>(dut_rd);
+                    float ref_val = std::bit_cast<float>(ref_rd);
                     if (std::abs(dut_val - ref_val) <= fp32_atol + fp32_rtol * std::abs(ref_val)) {
                       need_fix = true;
                     } else {
@@ -917,34 +926,31 @@ void gvm_t::stepRef() {
                 }
               }
               if (need_fix && !has_real_error) {
+                // REF replaces the entire register, including inactive lanes. Start from
+                // its post-step value and patch only the lanes that actually wrote back.
+                auto& ref = cur_insn.single_insn_cmp.ref_result.vreg_result;
+                const auto& dut = cur_insn.single_insn_cmp.dut_result.vreg_result;
+                for (uint32_t i = 0; i < warp_it->second.num_thread; ++i) {
+                  if (dut.mask[i]) ref.rd[i] = dut.rd[i];
+                }
                 gvmref_warp_single_vreg_t fix_data;
-                fix_data.reg_idx = cur_insn.single_insn_cmp.dut_result.vreg_result.reg_idx;
-                fix_data.data.assign(
-                    cur_insn.single_insn_cmp.dut_result.vreg_result.rd.begin(),
-                    cur_insn.single_insn_cmp.dut_result.vreg_result.rd.begin() + warp_it->second.num_thread);
+                fix_data.reg_idx = ref.reg_idx;
+                fix_data.data.assign(ref.rd.begin(), ref.rd.end());
                 if (coverage) ++coverage->fp_repair_calls;
                 gvmref_set_warp_single_vreg(item.software_wg_id, item.software_warp_id, fix_data);
-                // 同步修正 ref_result，使 doSingleInsnCmp 不报错
-                for (uint32_t i = 0; i < warp_it->second.num_thread; i++) {
-                  if (cur_insn.single_insn_cmp.dut_result.vreg_result.mask[i]) {
-                    cur_insn.single_insn_cmp.ref_result.vreg_result.rd[i] =
-                        cur_insn.single_insn_cmp.dut_result.vreg_result.rd[i];
-                  }
-                }
               }
             }
             break;
+          case DONT_CARE:
+            // No register was reported for this step. Wait for DUT writeback
+            // to distinguish an empty vector mask from a real type mismatch.
+            cur_insn.single_insn_cmp.ref_result.insn_type = InsnType::DONT_CARE;
+            if (coverage) ++coverage->ref_no_result;
+            logger->debug("GVM WARN[INSN_TYPE]: no REF register result at pc 0x{:08x}, insn 0x{:08x}",
+                          cur_insn.pc, cur_insn.insn);
+            break;
         }
-        if (cur_insn.single_insn_cmp.ref_done == 0) {
-          if (coverage) ++coverage->ref_no_result;
-          logger->debug(fmt::format("GVM WARN[INSN_TYPE]: suspected dut/ref insn-type mismatch on pc: 0x{:08x}, insn: 0x{:08x}.",
-            cur_insn.pc, cur_insn.insn)); // cmp care 但 ref 返回的 insn type 非 care
-          volatile bool temp_flag = cur_insn.single_insn_cmp.ref_done;
-        }
-        cur_insn.single_insn_cmp.ref_done = 1;
-        // 即便 gvmref_step_return_info.insn_result.insn_type 不在上面的 switch-case 中，也置为 ref_done = 1
-        // 避免因 care == 1 但 ref_done 恒为 0 导致该条目永远无法删除
-        // 在下面的 doSingleInsnCmp() 中会将其忽略而不进行比较（insn type switch-case 的 default）
+        cur_insn.single_insn_cmp.ref_done = true;
       }
       if (!item.barrier_retry) {
         cur_insn.retired = true;
@@ -1062,44 +1068,42 @@ int gvm_t::doSingleInsnCmp() {
               break;
             }
             case InsnType::VREG: {
-              if (insnIt->second.single_insn_cmp.ref_result.insn_type != InsnType::VREG) {
+              auto& cmp = insnIt->second.single_insn_cmp;
+              const auto& dut = cmp.dut_result.vreg_result;
+              const auto& ref = cmp.ref_result.vreg_result;
+              if (std::none_of(dut.mask.begin(), dut.mask.end(), [](bool active) { return active; })
+                  && (cmp.ref_result.insn_type == InsnType::DONT_CARE
+                      || (cmp.ref_result.insn_type == InsnType::VREG && dut.mask == ref.mask))) {
+                // Neither side wrote a lane. There is no architectural result to check.
+                cmp.cmp_pass = -2;
+                break;
+              }
+              if (cmp.ref_result.insn_type != InsnType::VREG) {
                 logger->error(
                     "GVM ERROR[VREG]: insn type mismatch at sm_id {}, hw_warp_id {}, sw_wg {}, sw_warp {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, dut_type=VREG",
                     warp.sm_id, warp.hardware_warp_id, warp.software_wg_id, warp.software_warp_id,
                     insnIt->second.dispatch_id, insnIt->second.pc, insnIt->second.insn
                 );
-                insnIt->second.single_insn_cmp.cmp_pass = -1;
+                cmp.cmp_pass = -1;
                 break;
               }
-              bool mask_same = std::equal(
-                insnIt->second.single_insn_cmp.dut_result.vreg_result.mask.begin(),
-                insnIt->second.single_insn_cmp.dut_result.vreg_result.mask.begin() + warp.num_thread,
-                insnIt->second.single_insn_cmp.ref_result.vreg_result.mask.begin()
-              );
-              if ((insnIt->second.single_insn_cmp.dut_result.vreg_result.mask
-                != insnIt->second.single_insn_cmp.ref_result.vreg_result.mask)
-                || (!mask_same))
-              {
-                logger->error(fmt::format(
+              if (!same_vreg_target(dut, ref)) {
+                logger->error(
                   "GVM ERROR[VREG]: DUT and REF vreg insn result writeback mask or reg_idx mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "
-                  "insn_type VREG, DUT reg_idx: {}, REF reg_idx: {}, DUT mask: {}, REF mask: {}, DUT reg_idx: {}, REF reg_idx: {}",
+                  "insn_type VREG, DUT reg_idx: {}, REF reg_idx: {}, DUT mask: {}, REF mask: {}",
                   warp.sm_id, warp.hardware_warp_id, warp.software_wg_id,
                   warp.software_warp_id, insnIt->second.dispatch_id, insnIt->second.pc, insnIt->second.insn,
-                  insnIt->second.single_insn_cmp.dut_result.vreg_result.reg_idx,
-                  insnIt->second.single_insn_cmp.ref_result.vreg_result.reg_idx,
-                  mask_to_string(insnIt->second.single_insn_cmp.dut_result.vreg_result.mask, warp.num_thread),
-                  mask_to_string(insnIt->second.single_insn_cmp.ref_result.vreg_result.mask, warp.num_thread),
-                  insnIt->second.single_insn_cmp.dut_result.vreg_result.reg_idx,
-                  insnIt->second.single_insn_cmp.ref_result.vreg_result.reg_idx
-                ));
-                insnIt->second.single_insn_cmp.cmp_pass = -1;
+                  dut.reg_idx, ref.reg_idx, mask_to_string(dut.mask, warp.num_thread),
+                  mask_to_string(ref.mask, warp.num_thread)
+                );
+                cmp.cmp_pass = -1;
               } else {
                 bool is_fp32 = isInsnCareCached(insnIt->second.insn, fp32_vreg_insns, fp32_vreg_cache);
                 for (uint32_t i = 0; i < warp.num_thread; i++) {
                   if (insnIt->second.single_insn_cmp.dut_result.vreg_result.mask[i]) {
                     if (is_fp32) {
-                      float dut_value = *reinterpret_cast<float*>(&insnIt->second.single_insn_cmp.dut_result.vreg_result.rd[i]);
-                      float ref_value = *reinterpret_cast<float*>(&insnIt->second.single_insn_cmp.ref_result.vreg_result.rd[i]);
+                      float dut_value = std::bit_cast<float>(dut.rd[i]);
+                      float ref_value = std::bit_cast<float>(ref.rd[i]);
                       if (std::abs(dut_value - ref_value) > fp32_atol + fp32_rtol * std::abs(ref_value)) {
                         logger->error(fmt::format(
                           "GVM ERROR[VREG_FP32]: DUT and REF vreg-float mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "

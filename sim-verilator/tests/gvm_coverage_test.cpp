@@ -18,8 +18,11 @@ struct Reply {
     gvmref_insn_type type = DONT_CARE;
     uint32_t value = 1;
     bool stall = false;
+    uint32_t index = 1;
+    uint32_t mask = 3;
 };
 static std::deque<Reply> replies;
+static std::vector<gvmref_warp_single_vreg_t> repairs;
 
 extern "C" {
 int ventus_rtlsim_get_parameter(const char*, uint32_t* value) {
@@ -28,7 +31,10 @@ int ventus_rtlsim_get_parameter(const char*, uint32_t* value) {
 }
 int gvmref_set_warp_xreg(uint32_t, uint32_t, uint32_t, gvmref_warp_xreg_t) { return 0; }
 int gvmref_set_warp_vreg(uint32_t, uint32_t, uint32_t, const gvmref_warp_vreg_t&) { return 0; }
-int gvmref_set_warp_single_vreg(uint32_t, uint32_t, const gvmref_warp_single_vreg_t&) { return 0; }
+int gvmref_set_warp_single_vreg(uint32_t, uint32_t, const gvmref_warp_single_vreg_t& fix) {
+    repairs.push_back(fix);
+    return 0;
+}
 int gvmref_bind_workgroup_slot(uint32_t, uint32_t) { return 0; }
 int gvmref_bind_workgroup_lds_base(uint32_t, uint64_t) { return 0; }
 uint32_t gvmref_get_next_pc(uint32_t, uint32_t) { return next_pc; }
@@ -43,7 +49,7 @@ void gvmref_step(uint32_t, uint32_t, gvmref_step_return_info_t* ret) {
     ret->insn = reply.insn;
     ret->insn_result.insn_type = reply.type;
     ret->insn_result.xreg_result = { reply.value, 1 };
-    ret->insn_result.vreg_result = { { reply.value, reply.value }, 1, 3 };
+    ret->insn_result.vreg_result = { { reply.value, reply.value }, reply.index, reply.mask };
     if (!reply.stall)
         next_pc += 4;
 }
@@ -115,6 +121,46 @@ int main(int argc, char** argv) {
         next_pc -= 4;
         replies = { { 0x1 }, { 0 }, { ADDI, XREG } };
         tick();
+    } else if (scenario.starts_with("vreg_")) {
+        // Keep the low five bits identical for v1 and v33. Only the prefix distinguishes them.
+        const bool extended = scenario.starts_with("vreg_ext");
+        const bool fp = scenario.starts_with("vreg_fp");
+        const uint32_t word = fp ? VFADD : VADD;
+        dispatch(0, word, extended);
+        dispatch(1, X0);
+        scalar(1, X0);
+        vector_wb(0, word, fp ? 0x3f800001 : 1);
+        auto& wb = g_vreg_wb_data.at({ 0, 0, 0 });
+        Reply ref { word, VREG, fp ? 0x3f800000u : 1u };
+        if (extended) {
+            next_pc -= 4;
+            replies.push_back({ 0x1 });
+            ref.index = 33;
+            wb.reg_idx = scenario == "vreg_ext_match" ? 33 : 1;
+        }
+        if (scenario == "vreg_wrong" || scenario == "vreg_fp_wrong")
+            wb.reg_idx = 2;
+        if (scenario == "vreg_fp_mask" || scenario == "vreg_fp_partial") {
+            wb.wvd_mask[1] = false;
+            wb.rd_data[1] = 0xdeadbeef;
+            if (scenario == "vreg_fp_partial")
+                ref.mask = 1;
+        }
+        if (scenario == "vreg_no_ref" || scenario == "vreg_empty_no_ref")
+            ref.type = DONT_CARE;
+        if (scenario.starts_with("vreg_empty")) {
+            wb.wvd_mask = {};
+            ref.mask = 0;
+            wb.reg_idx = 2;
+        }
+        replies.push_back(ref);
+        replies.push_back({ X0 });
+        tick();
+        if (scenario == "vreg_fp_partial") {
+            assert(repairs.size() == 1 && repairs[0].reg_idx == 1);
+            assert(repairs[0].data.size() >= 2 && repairs[0].data[0] == 0x3f800001);
+            assert(repairs[0].data[1] == 0x3f800000); // Masked lane must keep its REF value.
+        }
     } else if (scenario == "policy") {
         dispatch(0, CSR);
         dispatch(1, ORI);

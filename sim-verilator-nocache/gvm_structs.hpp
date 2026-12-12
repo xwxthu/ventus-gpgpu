@@ -47,7 +47,7 @@ struct single_insn_cmp_t {
   bool ref_done;
   insn_result_t dut_result; // dut_done 为 true 时，其中的内容才有效
   insn_result_t ref_result; // ref_done 为 true 时，其中的内容才有效
-  int cmp_pass; // 0 for not compared yet, 1 for cmp pass, -1 for cmp fail, -2 for unknown insn type
+  int cmp_pass; // 0 for not compared yet, 1 for cmp pass, -1 for cmp fail, -2 for unknown type or no active result
 };
 
 struct insn_t {

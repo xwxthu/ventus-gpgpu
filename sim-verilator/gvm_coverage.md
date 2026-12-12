@@ -31,7 +31,7 @@ run_metered() {
 | `barrier_retries` | 进入第二阶段重试的次数，含重试后仍等待的情况 |
 | `ref_calls`、`ref_executed` | REF 返回次数及其中 `insn_executed` 非零的次数，含扩展前缀和重试 |
 | `pc_checks`、`pc_mismatches` | 主步进及 barrier 重试前的 PC 核对次数与失配次数。扩展前缀不单独核对 |
-| `ref_no_result` | 需要逐条比较，但 REF 没有返回 XREG/VREG 结果的次数。后续若以合法 DUT 类型进入比较，将由现有比较器按类型不匹配判为失败 |
+| `ref_no_result` | 需要逐条比较，但 REF 没有返回 XREG/VREG 结果的次数。DUT 有标量写回或向量掩码非空时记为类型失配，DUT 向量掩码为空时记入 unknown |
 | `fp_repair_calls` | 浮点容差路径调用 REF 向量修复接口的次数，计一次接口调用，不区分 lane 或返回码 |
 | `totals`、`by_opcode` | 所有已入 ROB 指令合计和非空桶。桶的 JSON 键为十进制字符串 `str(insn & 0x7f)`，例如 0x57 对应 `"87"`。同一操作码可对应多个助记符 |
 
@@ -62,7 +62,7 @@ compared = passed + failed
 - `event=finish` 表示仿真器收尾，仍可能有比较失败或未完成。其他常规收尾标记为 `sim_error`、`timeout` 或 `interrupted`。未显式销毁的实例可由退出清理回调标为 `process_exit`，单独销毁计数器可标为 `destroyed`。
 - `setFatalMismatch` 在调用 `abort()` 前导出 `fatal_mismatch` 和原始错误文本 `detail`。Core 内现有断言触发前导出 `internal_assert`，编译时通过 `NDEBUG` 关闭断言则不触发该路径。未安装新信号处理器。进程被 SIGKILL、段错误、Core 以外的断言或断电强制终止时，文件可能缺失或不完整。
 - 结果描述当前实现实际执行的检查。两个后端保留各自策略。带缓存的标量名单包括 ORI、ANDI，并对 mstatus 排除逐条比较。无缓存当前缺少这两种标量指令，也没有该 mstatus 排除。不能直接把后端差异归因于缓存。
-- 当前 `doRetireCmp` 已停用，退休数不代表整堆寄存器核对次数。现有 VREG 比较条件没有核对目标寄存器编号，掩码为空的向量也可能得到通过结论。`failed` 只表示已结论的逐指令比较失败，不包括所有写回元数据、同步、调度或 PC 错误。
+- 当前 `doRetireCmp` 已停用，退休数不代表整堆寄存器核对次数。VREG 比较会核对包含扩展位的逻辑目的寄存器号、掩码及活动 lane 结果。双方均未写入任何 lane 时记为 unknown。浮点容差修复只在类型、编号、掩码匹配后进行，并保留 REF 中的非活动 lane。`failed` 只表示已结论的逐指令比较失败，不包括所有写回元数据、同步、调度或 PC 错误。
 - 本指标描述给定工作负载中的动态检查行为，不能据此推算整个 ISA 覆盖率或硬件故障检出率。
 
 ## 轻量回归
