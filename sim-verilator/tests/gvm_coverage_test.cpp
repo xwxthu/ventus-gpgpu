@@ -162,13 +162,43 @@ int main(int argc, char** argv) {
             assert(repairs[0].data[1] == 0x3f800000); // Masked lane must keep its REF value.
         }
     } else if (scenario == "policy") {
-        dispatch(0, CSR);
-        dispatch(1, ORI);
-        dispatch(2, ADDI);
-        scalar(0, CSR, 2);
-        scalar(1, ORI);
-        scalar(2, ADDI);
-        replies = { { CSR, XREG }, { ORI, XREG }, { ADDI, XREG } };
+        constexpr uint32_t ANDI = 0x7093;
+        uint32_t id = 0;
+        auto pair = [&](uint32_t insn, uint32_t dut, uint32_t ref) {
+            dispatch(id, insn);
+            scalar(id++, insn, dut);
+            replies.push_back({ insn, XREG, ref });
+        };
+        pair(CSR, 0x1800, 0x80000600);  // platform-owned bits differ
+        pair(CSR, 0x1888, 0x80000688);  // both writable bits agree
+        pair(CSR, 0x1808, 0x80000600);  // MIE differs
+        pair(CSR, 0x1800, 0x80000680);  // MPIE differs
+        pair(CSR, 0x1804, 0x80000600);  // invalid tied bit
+        pair(CSR, 0x1000, 0x80000600);  // invalid MPP
+        pair(ORI, 1, 1);
+        pair(ANDI, 3, 1);
+        pair(ADDI, 1, 1);
+        tick();
+    } else if (scenario == "fp_edges") {
+        uint32_t id = 0;
+        auto pair = [&](uint32_t dut, uint32_t ref) {
+            dispatch(id, VFADD);
+            vector_wb(id++, VFADD, dut);
+            replies.push_back({ VFADD, VREG, ref });
+        };
+        pair(0x7fc00000, 0x7fc00000);
+        pair(0xff800000, 0xff800000);
+        pair(0x3f800001, 0x3f800000);
+        pair(0x7fc00000, 0x3f800000);
+        pair(0x3f800000, 0x7fc00000);
+        pair(0x7fc00001, 0x7fc00000);
+        pair(0x7f800000, 0xff800000);
+        pair(0x3f800000, 0x7f800000);
+        pair(0x80000000, 0);
+        pair(0x3f800000, 0x40000000);
+        dispatch(id, X0);
+        scalar(id, X0);
+        replies.push_back({ X0 });
         tick();
     } else if (scenario == "fatal") {
         dispatch(0, ADDI);

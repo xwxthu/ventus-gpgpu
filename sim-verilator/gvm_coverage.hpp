@@ -52,6 +52,8 @@ struct gvm_coverage_t {
     uint64_t ref_calls = 0;
     uint64_t ref_executed = 0;
     uint64_t ref_no_result = 0;
+    uint64_t mstatus_checks = 0;
+    uint64_t mstatus_raw_differences = 0;
     uint64_t fp_repair_calls = 0;
 
     static std::unique_ptr<gvm_coverage_t> fromEnv(const char* backend);

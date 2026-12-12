@@ -119,11 +119,17 @@ class CoverageTests(unittest.TestCase):
                                       unknown=int(not active), pending=0)
                     self.check_counts(row, ref_no_result=int(case != "empty"))
 
-    def test_existing_policy_differences(self):
-        cached = self.summary("gvm-with-cache", "policy")
-        uncached = self.summary("gvm-no-cache", "policy")
-        self.check_counts(cached["totals"], rgis=3, skipped_mstatus=1, passed=2, failed=0)
-        self.check_counts(uncached["totals"], rgis=2, skipped_other=1, passed=1, failed=1)
+    def test_masked_csr_and_integer_policy(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "policy")
+            self.check_counts(row, mstatus_checks=6, mstatus_raw_differences=6)
+            self.check_counts(row["totals"], rgis=9, skipped_mstatus=0, passed=4, failed=5)
+
+    def test_fp_edges(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "fp_edges")
+            self.check_counts(row, fp_repair_calls=1)
+            self.check_counts(row["totals"], passed=3, failed=7)
 
     def test_abort(self):
         for backend in BACKENDS:

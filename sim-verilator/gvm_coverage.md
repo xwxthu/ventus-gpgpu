@@ -61,8 +61,8 @@ compared = passed + failed
 
 - `event=finish` 表示仿真器收尾，仍可能有比较失败或未完成。其他常规收尾标记为 `sim_error`、`timeout` 或 `interrupted`。未显式销毁的实例可由退出清理回调标为 `process_exit`，单独销毁计数器可标为 `destroyed`。
 - `setFatalMismatch` 在调用 `abort()` 前导出 `fatal_mismatch` 和原始错误文本 `detail`。Core 内现有断言触发前导出 `internal_assert`，编译时通过 `NDEBUG` 关闭断言则不触发该路径。未安装新信号处理器。进程被 SIGKILL、段错误、Core 以外的断言或断电强制终止时，文件可能缺失或不完整。
-- 结果描述当前实现实际执行的检查。两个后端保留各自策略。带缓存的标量名单包括 ORI、ANDI，并对 mstatus 排除逐条比较。无缓存当前缺少这两种标量指令，也没有该 mstatus 排除。不能直接把后端差异归因于缓存。
-- 当前 `doRetireCmp` 已停用，退休数不代表整堆寄存器核对次数。VREG 比较会核对包含扩展位的逻辑目的寄存器号、掩码及活动 lane 结果。双方均未写入任何 lane 时记为 unknown。浮点容差修复只在类型、编号、掩码匹配后进行，并保留 REF 中的非活动 lane。`failed` 只表示已结论的逐指令比较失败，不包括所有写回元数据、同步、调度或 PC 错误。
+- 两个后端的标量表均包含 ORI、ANDI。对 mstatus 读回，比较 RTL 可写位 MIE、MPIE 和目的寄存器号，同时单独验证其余 DUT 位符合 CSR.scala 的常量（MPP=3，其余为零）。报告 mstatus_checks 与 mstatus_raw_differences，保留不同平台拥有的状态差异。该策略仅适用于当前配置。
+- 退休统计只表示通过软件 ROB 边界。VREG 检查逻辑目的号、掩码与活动 lane。双方均无有效写回时记录 unknown，若一侧报告有效写回而另一侧没有，则报告失配。
 - 本指标描述给定工作负载中的动态检查行为，不能据此推算整个 ISA 覆盖率或硬件故障检出率。
 
 ## 轻量回归
@@ -76,3 +76,7 @@ GVM_TEST_CXXFLAGS='-O1 -g0 -fsanitize=address,undefined -fno-sanitize-recover=al
 ```
 
 若使用独立克隆，可令 `GVM_REF_INCLUDE_DIR` 指向 ventus-env 的 `spike/gvmref` 目录。无缓存 Core 本身仍采用原有的相对头文件路径。
+
+## 浮点判据
+
+比较与同步使用 gvm_compare.hpp 中的同一判据。位型完全相同时通过。位型不同的非有限数、符号不同的两个零会报告差异。其他有限数按绝对和相对容差判断。对 NaN 载荷和带符号零的严格比较属于本实验的选择，并不表示所有 ISA 都要求这些位相同。两个阈值沿用原实现。

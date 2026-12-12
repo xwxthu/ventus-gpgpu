@@ -92,6 +92,8 @@ void gvm_coverage_t::finish(const char* event, const char* detail) noexcept {
             { "ref_calls", ref_calls },
             { "ref_executed", ref_executed },
             { "ref_no_result", ref_no_result },
+            { "mstatus_checks", mstatus_checks },
+            { "mstatus_raw_differences", mstatus_raw_differences },
             { "fp_repair_calls", fp_repair_calls },
             { "totals", totals },
             { "by_opcode", by_opcode },

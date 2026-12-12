@@ -13,6 +13,7 @@
 #include "gvmref_interface.h"
 #include "gvm_global_var.hpp"
 #include "gvm.hpp"
+#include "../sim-verilator/gvm_compare.hpp"
 #include "gvm_structs.hpp"
 #include "ventus_rtlsim.h"
 #include <bitset>
@@ -319,10 +320,7 @@ void gvm_t::getDutInsnDispatch() {
     d.single_insn_cmp.care = isInsnCareCached(item.insn, single_insn_cmp_care_insns, single_cmp_care_cache);
     const bool scalar_single_cmp_care =
         isInsnCareCached(item.insn, scalar_single_insn_cmp_care_insns, scalar_single_cmp_care_cache);
-    // Spike and the DUT expose different platform-owned mstatus bits.
-    const bool is_mstatus_csr =
-        (item.insn & 0x7f) == 0x73 && ((item.insn >> 20) & 0xfff) == 0x300;
-    if ((scalar_single_cmp_care && getInsnRd(item.insn) == 0) || is_mstatus_csr) {
+    if (scalar_single_cmp_care && getInsnRd(item.insn) == 0) {
       d.single_insn_cmp.care = false;
     }
     d.single_insn_cmp.dut_done = 0;
@@ -346,7 +344,7 @@ void gvm_t::getDutInsnDispatch() {
         warp->insns[d.dispatch_id] = d;
         if (coverage) {
           coverage->opcode(d.insn).dispatch(
-              d.care, d.single_insn_cmp.care, scalar_single_cmp_care && getInsnRd(d.insn) == 0, is_mstatus_csr
+              d.care, d.single_insn_cmp.care, scalar_single_cmp_care && getInsnRd(d.insn) == 0, false
           );
         }
         if (d.single_insn_cmp.care) {
@@ -914,9 +912,7 @@ void gvm_t::stepRef() {
                   uint32_t dut_rd = cur_insn.single_insn_cmp.dut_result.vreg_result.rd[i];
                   uint32_t ref_rd = cur_insn.single_insn_cmp.ref_result.vreg_result.rd[i];
                   if (dut_rd != ref_rd) {
-                    float dut_val = std::bit_cast<float>(dut_rd);
-                    float ref_val = std::bit_cast<float>(ref_rd);
-                    if (std::abs(dut_val - ref_val) <= fp32_atol + fp32_rtol * std::abs(ref_val)) {
+                    if (gvm_compare::fp32_matches(dut_rd, ref_rd, fp32_atol, fp32_rtol)) {
                       need_fix = true;
                     } else {
                       has_real_error = true;
@@ -1048,10 +1044,14 @@ int gvm_t::doSingleInsnCmp() {
                 insnIt->second.single_insn_cmp.cmp_pass = -1;
                 break;
               }
-              if ((insnIt->second.single_insn_cmp.dut_result.xreg_result.rd
-                != insnIt->second.single_insn_cmp.ref_result.xreg_result.rd)
-                || (insnIt->second.single_insn_cmp.dut_result.xreg_result.reg_idx
-                != insnIt->second.single_insn_cmp.ref_result.xreg_result.reg_idx)) {
+              const auto& dut = insnIt->second.single_insn_cmp.dut_result.xreg_result;
+              const auto& ref = insnIt->second.single_insn_cmp.ref_result.xreg_result;
+              const auto word = insnIt->second.insn;
+              if (coverage && gvm_compare::is_mstatus(word)) {
+                ++coverage->mstatus_checks;
+                coverage->mstatus_raw_differences += (dut.rd != ref.rd);
+              }
+              if (dut.reg_idx != ref.reg_idx || !gvm_compare::scalar_matches(word, dut.rd, ref.rd)) {
                 logger->error(fmt::format(
                   "GVM ERROR[XREG]: insn result mismatch sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, insn_type XREG, DUT reg_idx: {}, REF reg_idx: {}, DUT rd: 0x{:08x}, REF rd: 0x{:08x}",
                   warp.sm_id, warp.hardware_warp_id, warp.software_wg_id,
@@ -1104,7 +1104,7 @@ int gvm_t::doSingleInsnCmp() {
                     if (is_fp32) {
                       float dut_value = std::bit_cast<float>(dut.rd[i]);
                       float ref_value = std::bit_cast<float>(ref.rd[i]);
-                      if (std::abs(dut_value - ref_value) > fp32_atol + fp32_rtol * std::abs(ref_value)) {
+                      if (!gvm_compare::fp32_matches(dut.rd[i], ref.rd[i], fp32_atol, fp32_rtol)) {
                         logger->error(fmt::format(
                           "GVM ERROR[VREG_FP32]: DUT and REF vreg-float mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "
                           "vreg_idx {}, vec_element_idx {}, DUT value: {}, REF value: {}",
