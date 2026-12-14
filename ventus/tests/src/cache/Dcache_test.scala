@@ -52,15 +52,19 @@ class L1RTABTest extends AnyFreeSpec with ChiselScalatestTester {
       //dut.clock.step(1)
       //dut.io.RTABReq_st0.valid.poke(false.B)
       // Step 2: Send a stage 1 request
-      dut.io.RTABReq_st1.bits.CoreReqData.tag.poke(0x1234.U)
-      dut.io.RTABReq_st1.bits.CoreReqData.setIdx.poke(0x56.U)
+      val block = BigInt(0x123456)
+      val setBits = dut.io.RTABReq_st1.bits.CoreReqData.setIdx.getWidth
+      val set = block & ((BigInt(1) << setBits) - 1)
+      val tag = block >> setBits
+      dut.io.RTABReq_st1.bits.CoreReqData.tag.poke(tag.U)
+      dut.io.RTABReq_st1.bits.CoreReqData.setIdx.poke(set.U)
       dut.io.RTABReq_st1.bits.wshrIdx.poke(1.U)
       dut.io.RTABReq_st1.bits.mshrIdx.poke(1.U)
       dut.io.RTABReq_st1.bits.ReqType.poke(6.U)
       dut.io.RTABReq_st1.valid.poke(true.B)
 
-      dut.io.RTABReq_st0.bits.CoreReqData.tag.poke(0x1234.U)
-      dut.io.RTABReq_st0.bits.CoreReqData.setIdx.poke(0x56.U)
+      dut.io.RTABReq_st0.bits.CoreReqData.tag.poke(tag.U)
+      dut.io.RTABReq_st0.bits.CoreReqData.setIdx.poke(set.U)
       dut.io.RTABReq_st0.valid.poke(true.B)
       dut.clock.step(1)
       dut.io.RTABReq_st1.valid.poke(false.B)
@@ -78,7 +82,7 @@ class L1RTABTest extends AnyFreeSpec with ChiselScalatestTester {
 
       // Step 3: Update RTAB entry
       dut.clock.step(3)
-      dut.io.RTABUpdate.bits.blockAddr.poke(0x123456.U)
+      dut.io.RTABUpdate.bits.blockAddr.poke(block.U)
       dut.io.RTABUpdate.bits.wshrIdx.poke(2.U)
       dut.io.RTABUpdate.bits.mshrIdx.poke(1.U)
       dut.io.RTABUpdate.bits.updateType.poke(0.U)

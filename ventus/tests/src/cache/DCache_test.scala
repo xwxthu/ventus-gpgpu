@@ -3,6 +3,7 @@ package play.cache
 import chisel3._
 import chisel3.util._
 import chiseltest._
+import chiseltest.simulator.{VerilatorCFlags, VerilatorFlags}
 import org.scalatest.freespec.AnyFreeSpec
 import L2cache.{TLBundleA_lite_custom, TLBundleD_lite_plus_custom, InclusiveCacheParameters_lite, TLBundleA_lite, TLBundleD_lite_plus, CacheParameters, InclusiveCacheMicroParameters}
 import L1Cache.AtomicUnit.AtomicUnit
@@ -24,7 +25,7 @@ class DCacheWrapperTest extends AnyFreeSpec with ChiselScalatestTester {
           ways = 8,
           sets = 32,
           l2cs = 1,
-          blockBytes = 64,
+          blockBytes = dcache_BlockWords << 2,
           beatBytes = dcache_BlockWords << 2
         ),
         micro = InclusiveCacheMicroParameters(
@@ -42,119 +43,66 @@ class DCacheWrapperTest extends AnyFreeSpec with ChiselScalatestTester {
         control = false,
         mmu = false
       )
-    )).withAnnotations(Seq(WriteVcdAnnotation)) { dut =>
-      // 初始化信号
-      dut.io.coreReq.initSource()
-      dut.io.coreRsp.initSink()
-      dut.io.coreRsp.ready.poke(true.B)
-      dut.clock.setTimeout(60)
-      //dut.io.pipe_req.bits.addr := Cat(blockAddr, blockAddrOffset)
-
+    )).withAnnotations(Seq(
+      VerilatorBackendAnnotation, WriteVcdAnnotation,
+      // ChiselTest 6 emits the historical WData alias in the C++ test
+      // driver. Verilator 5.050 names each 32-bit wide-vector word EData.
+      VerilatorCFlags(Seq("-DWData=EData")),
+      // A single translation unit avoids a second forced include conflicting
+      // with the ChiselTest driver's generated header.
+      VerilatorFlags(Seq("--output-split", "0"))
+    )) { dut =>
       dut.io.coreReq.valid.poke(false.B)
       dut.io.coreRsp.ready.poke(true.B)
-
+      dut.clock.setTimeout(60)
       dut.reset.poke(true.B)
-      dut.clock.step(1)
+      dut.clock.step()
       dut.reset.poke(false.B)
       dut.clock.step(5)
 
-      
-      val filename = s"ventus/txt/DCache/RAMOR_sameadd.txt"
-      val file = scala.io.Source.fromFile(filename)
-      val fileLines = file.getLines()
+      // RAMOR_sameadd reads block 4, performs an atomic operation with
+      // operand 6, and reads it again. The test memory starts at 2 * index.
+      val expected = scala.collection.mutable.Map(0 -> 8, 1 -> 8, 3 -> 14)
+      def advance(): Unit = {
+        if (dut.io.coreRsp.valid.peek().litToBoolean) {
+          val id = dut.io.coreRsp.bits.instrId.peek().litValue.toInt
+          assert(expected.contains(id), s"unexpected or duplicate response $id")
+          dut.io.coreRsp.bits.activeMask(0).expect(true.B)
+          dut.io.coreRsp.bits.data(0).expect(expected.remove(id).get.U)
+        }
+        dut.clock.step()
+      }
 
-      for (line <- fileLines) {
-        if (line.trim.nonEmpty) { // 检测line变量是否为空行
-          val fields = line.split(",")// 字段中不允许存在空格
-          dut.io.coreReq.valid.poke(true.B)
-          dut.io.coreReq.bits.opcode.poke(fields(4).U)
-          dut.io.coreReq.bits.param.poke(fields(5).U)
-          dut.io.coreReq.bits.instrId.poke(fields(0).U)
-          val blockIdxFromTxt = fields(1).U
-          val tagFromTxt = blockIdxFromTxt(dut.dcache.SetIdxBits+dut.dcache.TagBits-1,dut.dcache.SetIdxBits)
-          val setIdxFromTxt = blockIdxFromTxt(dut.dcache.SetIdxBits-1,0)
-          dut.io.coreReq.bits.tag.poke(tagFromTxt)
-          dut.io.coreReq.bits.setIdx.poke(setIdxFromTxt)
-          // 目前只支持测试标量
-          dut.io.coreReq.bits.perLaneAddr(0).blockOffset.poke(fields(2).U)
-          if(fields(6) == "d0"){
-            dut.io.coreReq.bits.perLaneAddr(0).activeMask.poke(true.B)
-            dut.io.coreReq.bits.perLaneAddr(0).wordOffset1H.poke("b1111".U)
-            (1 until dut.dcache.NLanes).foreach { iofL =>
-              dut.io.coreReq.bits.perLaneAddr(iofL).activeMask.poke(false.B)
-              dut.io.coreReq.bits.perLaneAddr(iofL).wordOffset1H.poke("b1111".U)
-            }
-          } else if (fields(6) == "d1"){
-            (1 until dut.dcache.NLanes).foreach { iofL =>
-              dut.io.coreReq.bits.perLaneAddr(iofL).activeMask.poke(true.B)
-              dut.io.coreReq.bits.perLaneAddr(iofL).wordOffset1H.poke("b1111".U)
-            }
-          } else {
-            println("错误：vector or scalar栏格式错误！")
-            sys.exit(1)
+      val file = scala.io.Source.fromFile("ventus/txt/DCache/RAMOR_sameadd.txt")
+      val lines = try file.getLines().toVector finally file.close()
+      for (line <- lines) {
+        if (line.trim.nonEmpty) {
+          val fields = line.split(",")
+          require(fields.length == 7 && fields(6) == "d0", "expected a scalar memory request")
+          val req = dut.io.coreReq.bits
+          req.opcode.poke(fields(4).U)
+          req.param.poke(fields(5).U)
+          req.instrId.poke(fields(0).U)
+          val block = fields(1).U.litValue
+          val setBits = req.setIdx.getWidth
+          req.tag.poke((block >> setBits).U)
+          req.setIdx.poke((block & ((BigInt(1) << setBits) - 1)).U)
+          req.perLaneAddr(0).blockOffset.poke(fields(2).U)
+          req.data(0).poke(fields(3).U)
+          for (lane <- 0 until req.perLaneAddr.length) {
+            req.perLaneAddr(lane).activeMask.poke((lane == 0).B)
+            req.perLaneAddr(lane).wordOffset1H.poke(15.U)
           }
-          dut.io.coreReq.bits.data(0).poke(fields(3).U)
-         // println("op="+fields(0),", blockaddr="+fields(4))
-          fork
-            .withRegion(Monitor) {
-              while (dut.io.coreReq.ready.peek().litToBoolean == false) {
-                dut.clock.step(1)
-              }
-            }
-            .joinAndStep(dut.clock)
-
+          dut.io.coreReq.valid.poke(true.B)
+          while (!dut.io.coreReq.ready.peek().litToBoolean) advance()
         } else {
           dut.io.coreReq.valid.poke(false.B)
-          dut.clock.step(1)
-
         }
+        advance()
       }
-      //dut.io.coreReq.enqueueSeq()
       dut.io.coreReq.valid.poke(false.B)
-
-      dut.clock.step(30)
-      file.close()
-      // 测试写操作
-      //dut.io.coreReq.valid.poke(true.B)
-      //dut.io.coreReq.bits.instrId.poke(0.U)
-      //dut.io.coreReq.bits.opcode.poke(1.U)  // 写操作
-      //dut.io.coreReq.bits.param.poke(0.U)
-      //dut.io.coreReq.bits.tag.poke("h123".U)
-      //dut.io.coreReq.bits.setIdx.poke("h2".U)
-      //dut.io.coreReq.bits.perLaneAddr(0).activeMask.poke(true.B)
-      //dut.io.coreReq.bits.perLaneAddr(0).blockOffset.poke(0.U)
-      //dut.io.coreReq.bits.perLaneAddr(0).wordOffset1H.poke("b1111".U)
-      //dut.io.coreReq.bits.data(0).poke("h12345678".U)
-      //dut.clock.step(1)
-      //dut.io.coreReq.valid.poke(false.B)
-      //dut.io.coreReq.enqueue((new DCacheCoreReq(None)(p)).Lit(
-      //  _.instrId     -> 0.U,
-      //  _.opcode      -> 1.U,  // 写操作
-      //  _.param       -> 0.U,
-      //  _.tag         -> "h123".U,
-      //  _.setIdx                     ->"h45".U,
-      //  _.perLaneAddr(0).activeMask   ->true.B,
-      //  _.perLaneAddr(0).blockOffset  ->0.U,
-      //  _.perLaneAddr(0).wordOffset1H ->"b1111".U,
-      //  _.data(0)      -> "h12345678".U
-      //))
-      
-      //dut.clock.step(5)
-
-      //// 测试读操作
-      //val readReq = new DCacheCoreReq(None)(p)
-      //readReq.instrId.poke(1.U)
-      //readReq.opcode.poke(0.U)  // 读操作
-      //readReq.param.poke(0.U)
-      //readReq.tag.poke("h123".U)
-      //readReq.setIdx.poke("h45".U)
-      //readReq.perLaneAddr(0).activeMask.poke(true.B)
-      //readReq.perLaneAddr(0).blockOffset.poke(0.U)
-      //readReq.perLaneAddr(0).wordOffset1H.poke("b1111".U)
-      //dut.io.coreReq.enqueue(readReq)
-//
-      //// 等待响应
-      //dut.clock.step(10)
+      for (_ <- 0 until 30) advance()
+      assert(expected.isEmpty, s"missing responses for ${expected.keys.toSeq}")
     }
   }
-} 
+}

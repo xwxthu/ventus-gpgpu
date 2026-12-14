@@ -20,43 +20,28 @@ class AtomicUnitTest extends AnyFreeSpec with ChiselScalatestTester {
   
   "AtomicUnit atomic Operations" in {
     test(new AtomicWrapper(params)(param)).withAnnotations(Seq(WriteVcdAnnotation)) { dut =>
-      // Initialize signals
-    dut.io.L12ATUmemReq.initSource().setSourceClock(dut.clock)
-    //dut.io.L22ATUmemRsp.initSource().setSourceClock(dut.clock)
-    //dut.io.ATU2L2memReq.initSink().setSinkClock(dut.clock)
-    //dut.io.ATU2L1memRsp.initSink().setSinkClock(dut.clock)
-    dut.io.ATU2L1memRsp.ready.poke(true.B)
-      // Create two threads
-        // Test LR operation
-        dut.io.L12ATUmemReq.enqueue(new TLBundleA_lite(params).Lit(
-          _.opcode -> 2.U,
-          _.param -> 4.U, // arith add
-          _.size -> 0.U,
-          _.address -> "h10".U,
-          _.data -> 4.U,
-          _.mask -> "b0000_0000_0000_1111".U,
-          _.source -> 1.U
-        ))
-        dut.clock.step(1)
-        dut.io.ATU2L1memRsp.ready.poke(false.B)
-        dut.io.L12ATUmemReq.enqueue(new TLBundleA_lite(params).Lit(
-          _.opcode -> 1.U,
-          _.param -> 0.U, // put
-          _.size -> 0.U,
-          _.address -> "h10".U,
-          _.data -> 8.U,
-          _.mask -> "b0000_0000_0000_1111".U,
-          _.source -> 6.U
-        ))
-        dut.clock.step(1)
-        dut.io.ATU2L1memRsp.ready.poke(true.B)
-        dut.clock.step(5)
-        
-      
-        
-        // Send response
-        
-        dut.clock.step(6)
+      dut.io.L12ATUmemReq.initSource().setSourceClock(dut.clock)
+      dut.io.ATU2L1memRsp.ready.poke(true.B)
+
+      def request(op: Int, param: Int, data: Int, source: Int): TLBundleA_lite = {
+        type Field = TLBundleA_lite => (Data, Data)
+        val fields = Seq[Field](
+          _.opcode -> op.U, _.param -> param.U, _.size -> 0.U,
+          _.address -> "h10".U, _.data -> data.U, _.mask -> 15.U, _.source -> source.U
+        )
+        val metadata = if (SPIKE_OUTPUT) Seq[Field](
+          _.spike_info.get.pc -> 0.U, _.spike_info.get.vaddr -> "h10".U
+        ) else Seq.empty[Field]
+        new TLBundleA_lite(params).Lit((fields ++ metadata): _*)
+      }
+
+      dut.io.L12ATUmemReq.enqueue(request(op = 2, param = 4, data = 4, source = 1))
+      dut.clock.step()
+      dut.io.ATU2L1memRsp.ready.poke(false.B)
+      dut.io.L12ATUmemReq.enqueue(request(op = 1, param = 0, data = 8, source = 6))
+      dut.clock.step()
+      dut.io.ATU2L1memRsp.ready.poke(true.B)
+      dut.clock.step(11)
     }
   }
-} 
+}

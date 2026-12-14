@@ -21,13 +21,14 @@ class L2CacheUtil(params: InclusiveCacheParameters_lite) extends Module {
   val romSize = 256  // 1KB ROM
   val rom = Mem(romSize, UInt((dcache_BlockWords * xLen).W))
   val init = RegInit(true.B)
-  // Initialize ROM with some test data
-  when(!init){
-  for (i <- 0 until romSize) {
-    rom.write(i.U, (i * 2).U)
+  // The first active cycle after reset initializes the test memory. Do
+  // not rely on a simulator-specific pre-reset value of the init bit.
+  when(init) {
+    for (i <- 0 until romSize) {
+      rom.write(i.U, (i * 2).U)
+    }
+    init := false.B
   }
-  init := false.B
-}
 
   // Request queue
   val reqQueue = Module(new Queue(new Bundle {
@@ -234,6 +235,11 @@ class DCacheWrapperWithAtomic(params: InclusiveCacheParameters_lite, SV: Option[
   dcache.io.coreReq <> buffer.io.deq
   dcache.io.coreRsp <> io.coreRsp
 
+  dcache.io.perfEnable := true.B
+  dcache.io.perfReset := reset.asBool
+  ATUN.io.L12ATUmemReq.bits.spike_info.foreach { info =>
+    info := dcache.io.memReq.get.bits.spike_info.get
+  }
   ATUN.io.L12ATUmemReq.valid := dcache.io.memReq.get.valid
   ATUN.io.L12ATUmemReq.bits.opcode    := dcache.io.memReq.get.bits.a_opcode
   ATUN.io.L12ATUmemReq.bits.size      := DontCare
