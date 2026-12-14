@@ -417,6 +417,131 @@ class L2SchedulerIntegrationTest extends AnyFreeSpec with ChiselScalatestTester 
     }
   }
 
+  "an unrelated Put cannot cancel MSHR zero or expose its dirty victim" in {
+    test(new SchedulerIntegrationHarness(params)) { dut =>
+      initialize(dut)
+      val observer = new Observer(dut)
+      reset(dut, observer)
+
+      val address0 = BigInt(0x00)
+      val address1 = BigInt(0x20)
+      val incoming = BigInt(0x40)
+      val blocker = BigInt(0x10)
+      val unrelated = BigInt(0x30)
+      val dirty = Map(address0 -> BigInt("a0" * 16, 16), address1 -> BigInt("b1" * 16, 16))
+      val way0 = fillLine(dut, observer, address0, source = 1, data = 0x10)
+      val way1 = fillLine(dut, observer, address1, source = 2, data = 0x21)
+      assert(way0 != way1)
+      fillLine(dut, observer, blocker, source = 3, data = 0x43)
+      fillLine(dut, observer, unrelated, source = 9, data = 0x44)
+      driveA(dut, observer, PutFullData, address0, source = 4, data = dirty(address0))
+      waitForResponse(dut, observer, source = 4)
+      driveA(dut, observer, PutFullData, address1, source = 5, data = dirty(address1))
+      waitForResponse(dut, observer, source = 5)
+
+      // Stall an unrelated hit on D so the dirty eviction must queue behind it.
+      dut.io.in_d.ready.poke(false.B)
+      driveA(dut, observer, Get, blocker, source = 6)
+      def await(predicate: => Boolean): Unit = {
+        var n = 0
+        while (!predicate && n < 64) {
+          observer.step()
+          n += 1
+        }
+        assert(predicate, "scheduler did not make progress")
+      }
+      await(dut.io.in_d.valid.peek().litToBoolean)
+
+      driveA(dut, observer, Get, incoming, source = 7)
+      await(dut.directoryResultValid.peek().litToBoolean && dut.directoryResultReady.peek().litToBoolean)
+      dut.directoryResultHit.expect(false.B)
+      val victim = Map(way0 -> address0, way1 -> address1)(dut.directoryResultWay.peek().litValue)
+      observer.step()
+      // Replay the intervening Put from another set. It must never cause
+      // the next Get to reach memory before this dirty line is written.
+      driveA(dut, observer, PutFullData, unrelated, source = 10, data = 0x54)
+      await(dut.directoryResultValid.peek().litToBoolean && dut.directoryResultReady.peek().litToBoolean)
+      dut.directoryResultHit.expect(true.B)
+      observer.step()
+      val expected = BigInt(1) << (if (victim == address0) way0 else way1).toInt
+      assert(dut.mshrOwned.peek().litValue == 1, "the active miss must be in MSHR zero")
+      assert((dut.io.directoryReservation.peek().litValue & expected) != 0,
+        "the unrelated Put cleared the pending primary miss reservation")
+
+      // A lookup of the pending victim cannot be admitted while its way is
+      // invalid and reserved. Keep the request stable until it is accepted.
+      dut.io.in_a.bits.opcode.poke(Get)
+      dut.io.in_a.bits.address.poke(victim.U)
+      dut.io.in_a.bits.source.poke(8.U)
+      dut.io.in_a.bits.data.poke(0.U)
+      dut.io.in_a.valid.poke(true.B)
+      for (_ <- 0 until 8) {
+        dut.io.in_a.ready.expect(false.B)
+        dut.io.out_a.valid.expect(false.B)
+        observer.step()
+      }
+
+      // Enqueue the writeback under outer A backpressure. Only the writeback
+      // may be presented before release, and it must carry the full dirty data.
+      dut.io.out_a.ready.poke(false.B)
+      dut.io.in_d.ready.poke(true.B)
+      waitForResponse(dut, observer, source = 6, Some(BigInt(0x43)))
+      await(dut.io.out_a.valid.peek().litToBoolean)
+      for (_ <- 0 until 3) {
+        dut.io.out_a.bits.opcode.expect(PutFullData)
+        dut.io.out_a.bits.address.expect(victim.U)
+        dut.io.out_a.bits.mask.expect("hffff".U)
+        dut.io.out_a.bits.data.expect(dirty(victim).U)
+        observer.step()
+      }
+      dut.io.out_a.ready.poke(true.B)
+      dut.io.out_a.valid.expect(true.B)
+      dut.io.out_a.bits.opcode.expect(PutFullData)
+      observer.step()
+
+      val (replacement, _) = waitForMemoryGet(dut, observer, incoming)
+      sendRefill(dut, observer, replacement, 0x32)
+      waitForFillCommit(dut, observer)
+      // Releasing the way permits the held Get. Track the D response for
+      // the incoming line concurrently with the new A handshake.
+      var accepted = false
+      var responded = false
+      var waited = 0
+      while ((!accepted || !responded) && waited < 64) {
+        if (dut.io.in_d.valid.peek().litToBoolean) {
+          dut.io.in_d.bits.source.expect(7.U)
+          dut.io.in_d.bits.data.expect(0x32.U)
+          assert(!responded)
+          responded = true
+        }
+        dut.io.out_a.valid.expect(false.B)
+        val fire = !accepted && dut.io.in_a.ready.peek().litToBoolean
+        observer.step()
+        if (fire) {
+          accepted = true
+          dut.io.in_a.valid.poke(false.B)
+        }
+        waited += 1
+      }
+      assert(accepted && responded)
+
+      // The subsequent miss may itself choose a dirty victim.
+      await(dut.io.out_a.valid.peek().litToBoolean)
+      if (dut.io.out_a.bits.opcode.peek().litValue == PutFullData.litValue) {
+        val second = dut.io.out_a.bits.address.peek().litValue
+        assert(second != victim && dirty.contains(second))
+        dut.io.out_a.bits.data.expect(dirty(second).U)
+        observer.step()
+      }
+      val (reread, _) = waitForMemoryGet(dut, observer, victim)
+      sendRefill(dut, observer, reread, dirty(victim))
+      waitForResponse(dut, observer, source = 8, Some(dirty(victim)))
+      observer.step(4)
+      dut.mshrOwned.expect(0.U)
+      dut.io.out_a.valid.expect(false.B)
+    }
+  }
+
   "a blocked fill candidate does not starve another ready MSHR" in {
     test(new SchedulerIntegrationHarness(livenessParams)) { dut =>
       initialize(dut)

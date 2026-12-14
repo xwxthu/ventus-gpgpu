@@ -408,7 +408,11 @@ class Scheduler(params: InclusiveCacheParameters_lite) extends Module
   // nn64k-007 Phase 4.5 迭代6: 算 mixed 的同时收集 mixedVec, 用于驱动 directory.io.resv_clear(撤销孤儿)。
   val mixedVec = Wire(Vec(params.mshrs, Bool()))
   mshrs.zipWithIndex.foreach { case (m, i) =>
-    mixedVec(i) := directory.io.result.valid && (OHToUInt(tagMatches)===i.asUInt) && (directory.io.result.bits.opcode =/= m.io.status.opcode)
+    // A zero one-hot vector also encodes as index zero. Only a secondary
+    // request actually accepted by this owner can cancel its future fill
+    // and release its reserved way. A hit or unrelated miss must not do so.
+    mixedVec(i) := directory.io.result.fire && !directory.io.result.bits.flush &&
+      tagMatches(i) && directory.io.result.bits.opcode =/= m.io.status.opcode
     m.io.mixed := mixedVec(i)
   }
   // mixed 落空撤销线: tagMatches one-hot ⇒ 至多一个 MSHR 被标 mixed; 把它的 (set,way) 喂回 Directory
