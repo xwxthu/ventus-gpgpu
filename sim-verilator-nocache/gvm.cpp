@@ -269,28 +269,35 @@ void gvm_t::getDutWarpNew() {
       return;
     }
 
-    // check if the warp is already in the list
-    bool found_sw = false;
-    bool found_hw = false;
-    for (const auto& warp : dut_active_warps) {
-      if (warp.second.software_wg_id == d.software_wg_id && warp.second.software_warp_id == d.software_warp_id) {
-        found_sw = true;
+    const warp_key_t key { d.software_wg_id, d.software_warp_id };
+    const auto hw = makeHwWarpKey(d.sm_id, d.hardware_warp_id);
+    if (dut_active_warps.contains(key)) {
+      setFatalMismatch("duplicate live software warp");
+    }
+    if (const auto* old = findWarpByHw(d.sm_id, d.hardware_warp_id)) {
+      // ENDPRG can precede the last VReg callback even beyond the next
+      // allocation. Never transfer pending steps, stores or barriers.
+      if (!gvm_coverage_t::drainEnabled() || !old->end_dispatched || !old->stores.empty()
+          || old->pending_single_insn_cmp_dispatch_ids.empty()
+          || !std::all_of(old->insns.begin(), old->insns.end(), [](const auto& pair) {
+               return pair.second.retired;
+             })) {
+        setFatalMismatch("physical warp reused before retirement or without ENDPRG");
       }
-      if (warp.second.sm_id == d.sm_id && warp.second.hardware_warp_id == d.hardware_warp_id) {
-        found_hw = true;
+      const warp_key_t owner { old->software_wg_id, old->software_warp_id };
+      for (const auto id : old->pending_single_insn_cmp_dispatch_ids) {
+        const auto& entry = old->insns.at(id);
+        const auto& cmp = entry.single_insn_cmp;
+        if (entry.care || !cmp.ref_done || cmp.dut_done || cmp.cmp_pass != 0 ||
+            !late_vreg.emplace(std::make_pair(hw, id), owner).second) {
+          setFatalMismatch("ambiguous or non-vector result at warp reuse");
+        }
+        logger->debug("GVM late VReg: sm_id={} hw_warp={} old_wg={} old_warp={} id={} pc=0x{:08x} new_wg={} new_warp={}",
+                      d.sm_id, d.hardware_warp_id, owner.first, owner.second, id, entry.pc, key.first, key.second);
+        if (coverage) ++coverage->late_vreg_expected;
       }
+      if (coverage) ++coverage->overlap_reuses;
     }
-    if (found_sw) {
-      logger->error("GVM INTERNAL error: repeated cta2warp dispatch with same software_wg_id {} & software_warp_id {}.",
-        d.software_wg_id, d.software_warp_id);
-      assert((finishCoverage("internal_assert"), false));
-    }
-    if (found_hw) {
-      logger->error("GVM INTERNAL error: repeated cta2warp dispatch with same sm_id {} & hardware_warp_id {}.",
-        d.sm_id, d.hardware_warp_id);
-      assert((finishCoverage("internal_assert"), false));
-    }
-    warp_key_t key { d.software_wg_id, d.software_warp_id };
     dut_active_warps[key] = d;
     hw_warp_to_sw_warp[makeHwWarpKey(d.sm_id, d.hardware_warp_id)] = key;
     sm_wgslot_to_sw_wg[makeSmWgslotKey(d.sm_id, d.wg_slot_id_in_warp_sche)] = d.software_wg_id;
@@ -328,7 +335,12 @@ void gvm_t::releaseWarp(dut_active_warp_t* warp) {
       "GVM info: endprg dispatched, deleting warp sm_id {}, hardware_warp_id {}",
       warp->sm_id, warp->hardware_warp_id
   );
-  hw_warp_to_sw_warp.erase(makeHwWarpKey(warp->sm_id, warp->hardware_warp_id));
+  // An older generation must never remove a newer generation's binding.
+  auto current = hw_warp_to_sw_warp.find(makeHwWarpKey(warp->sm_id, warp->hardware_warp_id));
+  if (current != hw_warp_to_sw_warp.end() &&
+      current->second == warp_key_t{warp->software_wg_id, warp->software_warp_id}) {
+    hw_warp_to_sw_warp.erase(current);
+  }
   bool has_same_wgslot = false;
   for (const auto& active_warp : dut_active_warps) {
     if (active_warp.second.sm_id == warp->sm_id
@@ -340,7 +352,9 @@ void gvm_t::releaseWarp(dut_active_warp_t* warp) {
     }
   }
   if (!has_same_wgslot) {
-    sm_wgslot_to_sw_wg.erase(makeSmWgslotKey(warp->sm_id, warp->wg_slot_id_in_warp_sche));
+    auto group = sm_wgslot_to_sw_wg.find(makeSmWgslotKey(warp->sm_id, warp->wg_slot_id_in_warp_sche));
+    if (group != sm_wgslot_to_sw_wg.end() && group->second == warp->software_wg_id)
+      sm_wgslot_to_sw_wg.erase(group);
   }
   if (coverage) {
     for (const auto& [id, insn] : warp->insns) {
@@ -382,6 +396,10 @@ void gvm_t::getDutInsnDispatch() {
 
     auto* warp = findWarpByHw(item.sm_id, item.hardware_warp_id);
     if (warp != nullptr && !warp->end_dispatched) {
+      if (late_vreg.contains({makeHwWarpKey(item.sm_id, item.hardware_warp_id), d.dispatch_id})) {
+        if (coverage) ++coverage->duplicate_dispatch;
+        setFatalMismatch("dispatch ID reused before older vector callback");
+      }
       if (warp->insns.find(d.dispatch_id) != warp->insns.end()) {
         if (coverage) ++coverage->duplicate_dispatch;
         logger->error(
@@ -487,6 +505,16 @@ void gvm_t::getDutVRegWbFinish() {
     }
     if (isInsnCareCached(item.second.insn, single_insn_cmp_care_insns, single_cmp_care_cache)) {
       auto* warp = findWarpByHw(item.second.sm_id, item.second.hardware_warp_id);
+      const auto id = item.second.dispatch_id;
+      const auto hw = makeHwWarpKey(item.second.sm_id, item.second.hardware_warp_id);
+      if (auto late = late_vreg.find({hw, id}); late != late_vreg.end()) {
+        warp = &dut_active_warps.at(late->second);
+        const auto& insn = warp->insns.at(id);
+        if (insn.pc != item.second.pc || insn.insn != item.second.insn)
+          setFatalMismatch("late VReg callback has inconsistent instruction metadata");
+        late_vreg.erase(late);
+        if (coverage) ++coverage->late_vreg_received;
+      }
       if (warp == nullptr) {
         logger->debug(
             "GVM info: vreg wb cannot find active warp sm_id={}, hw_warp_id={}, dispatch_id={}",

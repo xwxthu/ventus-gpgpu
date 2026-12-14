@@ -144,6 +144,31 @@ class CoverageTests(unittest.TestCase):
                 self.check_counts(row, disasm_cache=cache, disasm_hits=2*cache, disasm_scans=6-2*cache)
                 self.check_counts(row["totals"], tracked=6, retired=6, passed=6)
 
+    def test_overlap_reuse(self):
+        for backend in BACKENDS:
+            for case in ("same_cycle", "good", "bad"):
+                scenario = "reuse_" + case
+                path = self.work / f"{backend}-{scenario}.jsonl"
+                self.run_case(backend, scenario, path, drain=True)
+                self.run_case(backend, scenario, None, drain=True)
+                row = json.loads(path.read_text())
+                self.check_counts(row, overlap_reuses=1, late_vreg_expected=1, late_vreg_received=1,
+                                  drain_started=2, drain_completed=2, drain_pending=0, no_warp=0)
+                self.check_counts(row["totals"], tracked=4, retired=4, compared=4,
+                                  failed=int(case == "bad"), pending=0, unknown=0)
+
+    def test_reuse_guards(self):
+        for backend in BACKENDS:
+            for case, substring in [("live", "without ENDPRG"), ("dup", "duplicate live software"),
+                                    ("collision", "dispatch ID reused"), ("meta", "inconsistent instruction"),
+                                    ("unretired", "before retirement")]:
+                scenario = "reuse_" + case
+                path = self.work / f"{backend}-{scenario}.jsonl"
+                self.run_case(backend, scenario, path, -signal.SIGABRT, drain=True)
+                row = json.loads(path.read_text())
+                self.assertEqual(row["event"], "fatal_mismatch")
+                self.assertIn(substring, row["detail"])
+
     def test_barrier(self):
         for backend in BACKENDS:
             row = self.summary(backend, "barrier")

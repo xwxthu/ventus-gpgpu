@@ -39,6 +39,9 @@ private:
 
   std::map<warp_key_t, dut_active_warp_t> dut_active_warps;
   std::unordered_map<uint64_t, warp_key_t> hw_warp_to_sw_warp;
+  // Only outstanding vector callbacks of *retired* instructions may
+  // survive physical slot reuse. Keep the old software key for each.
+  std::map<std::pair<uint64_t, uint32_t>, warp_key_t> late_vreg;
   std::unordered_map<uint64_t, uint32_t> sm_wgslot_to_sw_wg;
   std::unordered_map<uint32_t, workgroup_runtime_binding_t> workgroup_runtime_bindings;
   std::unordered_map<uint32_t, bool> retire_care_cache;

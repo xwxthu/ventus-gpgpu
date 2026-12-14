@@ -66,6 +66,9 @@ struct gvm_coverage_t {
     uint64_t coordinate_mask_errors = 0;
     uint64_t disasm_hits = 0;
     uint64_t disasm_scans = 0;
+    uint64_t overlap_reuses = 0;
+    uint64_t late_vreg_expected = 0;
+    uint64_t late_vreg_received = 0;
     uint64_t drain_started = 0;
     uint64_t drain_completed = 0;
     uint64_t drain_retired = 0;

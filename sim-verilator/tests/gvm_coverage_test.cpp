@@ -134,6 +134,45 @@ int main(int argc, char** argv) {
             scalar(4, ADDI);
             tick(); // WB and ENDPRG in one cycle.
         }
+    } else if (scenario.starts_with("reuse_")) {
+        auto allocate = [&](unsigned group) {
+            g_cta2warp_data.push_back({ group, 0, 0, 0, 0, 0, 0, 0, 2 });
+            g_warp_xreg_init_data.push_back({ 0, 0, { 0 } });
+            g_warp_vreg_init_data.push_back({ 0, 0, { { 0, 0 } } });
+        };
+        dispatch(0, VADD);
+        if (scenario == "reuse_unretired") dispatch(1, ADDI);
+        tick();
+        if (scenario != "reuse_live") {
+            if (scenario != "reuse_unretired") replies.push_back({ VADD, VREG });
+            dispatch(scenario == "reuse_unretired" ? 2 : 1, END);
+            tick();
+        }
+        allocate(scenario == "reuse_dup" ? 0 : 1);
+        if (scenario == "reuse_same_cycle") vector_wb(0, VADD, 1);
+        tick();
+        if (scenario == "reuse_collision") {
+            dispatch(0, VADD);
+            tick();
+        }
+        next_pc = BASE + 8;
+        dispatch(2, VADD);
+        dispatch(3, ADDI);
+        scalar(3, ADDI);
+        replies = { { VADD, VREG, 7 }, { ADDI, XREG } };
+        if (scenario == "reuse_meta") vector_wb(0, VFADD, 1);
+        tick();
+        if (scenario != "reuse_same_cycle") vector_wb(0, VADD, scenario == "reuse_bad" ? 7 : 1);
+        vector_wb(2, VADD, 7);
+        tick();
+        // Retiring the prior generation must not erase the current binding.
+        dispatch(4, ADDI);
+        scalar(4, ADDI);
+        replies.push_back({ ADDI, XREG });
+        tick();
+        dispatch(5, END);
+        tick();
+        assert(replies.empty());
     } else if (scenario == "barrier") {
         dispatch(0, X0);
         scalar(0, X0);
