@@ -84,6 +84,7 @@ class ScoreboardUtil(n: Int,zero:Boolean=false)
   def set(en: Bool, addr: UInt): Unit = update(en, _next.asUInt | mask(en, addr)) // set r(addr) = 1
   def clear(en: Bool, addr: UInt): Unit = update(en, _next.asUInt & (~mask(en, addr)).asUInt) //clear r(addr) = 0
   def read(addr: UInt): Bool = r(addr)
+  def pending: Bool = r.orR
   def readBypassed(addr: UInt): Bool = _next(addr)
   private val _r = RegInit(0.U(n.W))
   private val r = if(zero) (_r >> 1 << 1) else _r
@@ -139,5 +140,9 @@ class Scoreboard extends Module{
   dontTouch(readb)
   dontTouch(readf)
   dontTouch(io)
-  io.delay:=read1|read2|read3|readm|readw|readb|readf|read_op_colV|read_op_colX
+  // Do not release a warp's register allocation while an older producer
+  // can still write it. ENDPRG is encoded as barrier with simt_stack_op.
+  val endprg = io.ibuffer_if_ctrl.barrier && io.ibuffer_if_ctrl.simt_stack_op
+  val endPending = endprg && (vectorReg.pending || scalarReg.pending || !io.fence_end)
+  io.delay:=read1|read2|read3|readm|readw|readb|readf|read_op_colV|read_op_colX|endPending
 }
