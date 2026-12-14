@@ -225,6 +225,39 @@ int main(int argc, char** argv) {
             replies.push_back({ word, XREG });
         }
         tick();
+    } else if (scenario == "loads") {
+        // The five scalar widths gate retirement, even for x0. Test two
+        // independent writes to x1 and hold the oldest completion back.
+        uint32_t id = 0;
+        for (uint32_t funct3 : {0, 1, 2, 4, 5}) {
+            const uint32_t word = 0x00450083 | (funct3 << 12);
+            const uint32_t value = 0xffff8000 | funct3;
+            dispatch(id, word);
+            if (id != 0) scalar(id, word, value);
+            replies.push_back({ word, XREG, value });
+            dispatch(++id, word);
+            scalar(id, word, value ^ 0x80000000u);
+            replies.push_back({ word, XREG, value });
+            const uint32_t x0 = word & ~0x80u;
+            dispatch(++id, x0);
+            scalar(id, x0);
+            replies.push_back({ x0 });
+            ++id;
+        }
+        // Other opcode-3 funct3 fields must not be selected on RV32.
+        for (uint32_t funct3 : {3, 6, 7}) {
+            const uint32_t word = 0x00450083 | (funct3 << 12);
+            dispatch(id++, word);
+            replies.push_back({ word });
+        }
+        dispatch(id, ADDI);
+        scalar(id, ADDI);
+        replies.push_back({ ADDI, XREG });
+        tick();
+        assert(next_pc == BASE);
+        scalar(0, 0x00450083, 0xffff8000);
+        tick();
+        assert(replies.empty());
     } else if (scenario == "policy") {
         constexpr uint32_t ANDI = 0x7093;
         uint32_t id = 0;

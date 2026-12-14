@@ -93,6 +93,13 @@ class CoverageTests(unittest.TestCase):
             self.check_counts(row, event="fatal_mismatch", store_enabled=True, store_selected=0)
             self.assertIn("gvmref_get_last_store", row["detail"])
 
+    def test_loads(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "loads")
+            self.check_counts(row["by_opcode"]["3"], tracked=18, rgis=15, pics=10, retired=18,
+                              passed=5, failed=5, skipped_x0=5, skipped_other=3, pending=0)
+            self.check_counts(row["totals"], passed=6, failed=5, unretired=0, unknown=0)
+
     def test_mixed(self):
         for backend in BACKENDS:
             row = self.summary(backend, "mixed")
