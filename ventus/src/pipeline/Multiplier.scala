@@ -201,8 +201,11 @@ class ArrayMultiplier(num_thread: Int, len: Int)
   val mac_out = Mux(func===FN_MACC|func===FN_MADD,(result.asSInt+cVec.last.asSInt).asUInt,(cVec.last.asSInt-result.asSInt).asUInt)
 
   val xlen = len - 1
-  val res = Mux(isMAC(func),mac_out(xlen,0),
-    Mux(func===FN_MULH | func===FN_MULHU, result(2*len-1, len),result(xlen,0)))//Mux(func===FN_MULH | func===FN_MULHU, result(2*xlen-1, xlen),result(xlen,0)))
+  // Signedness is selected at the inputs. All three high-product
+  // operations, including the mixed signed/unsigned form, return [63:32].
+  val highProduct = func === FN_MULH || func === FN_MULHU || func === FN_MULHSU
+  val res = Mux(isMAC(func), mac_out(xlen, 0),
+    Mux(highProduct, result(2 * len - 1, len), result(xlen, 0)))
   io.out.bits.result:=PipelineReg(latency)(res)
   io.out.bits.ctrl:=ctrlVec.last
   io.out.bits.mask:=maskVec.last
