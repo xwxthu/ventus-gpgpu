@@ -104,6 +104,12 @@ class CoverageTests(unittest.TestCase):
                 row = self.summary(backend, case, "fatal_mismatch")
                 self.assertIn("inconsistent scalar REF", row["detail"])
 
+    def test_rv32m_scalar(self):
+        for backend in BACKENDS:
+            row = self.summary(backend, "rv32m")
+            self.check_counts(row["by_opcode"]["51"], tracked=32, rgis=32, pics=24, retired=32,
+                              passed=8, failed=16, skipped_x0=8, pending=0)
+
     def test_loads(self):
         for backend in BACKENDS:
             row = self.summary(backend, "loads")

@@ -287,6 +287,31 @@ int main(int argc, char** argv) {
             replies.push_back({ word, XREG });
         }
         tick();
+    } else if (scenario == "rv32m") {
+        // All M-extension scalar writes go through the same retirement gate,
+        // even when an earlier multiply is still waiting for its result.
+        uint32_t id = 0;
+        for (uint32_t funct3 = 0; funct3 < 8; ++funct3) {
+            const uint32_t word = 0x027300b3 | (funct3 << 12);
+            for (uint32_t mode = 0; mode != 3; ++mode) {
+                dispatch(id, word);
+                if (id != 0) {
+                    scalar(id, word, mode == 1 ? 2 : 1);
+                    if (mode == 2) g_xreg_wb_data.back().reg_idx = 33;
+                }
+                replies.push_back({ word, XREG, 1 });
+                ++id;
+            }
+            const uint32_t zero = word & ~0x80u;
+            dispatch(id, zero);
+            scalar(id++, zero);
+            replies.push_back({ zero });
+        }
+        tick();
+        assert(next_pc == BASE);
+        scalar(0, 0x027300b3);
+        tick();
+        assert(next_pc == BASE + id * 4);
     } else if (scenario == "loads") {
         // The five scalar widths gate retirement, even for x0. Test two
         // independent writes to x1 and hold the oldest completion back.
