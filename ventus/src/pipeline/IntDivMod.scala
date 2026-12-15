@@ -43,17 +43,18 @@ class IntDivMod(xLen: Int) extends Module{
   // ---------------- pre phase -------------------
   val aLez = PriorityEncoder(unsignedAReg.asBools.reverse)
   val dLez = PriorityEncoder(unsignedDReg.asBools.reverse)
-  val iter = Mux(aLez > dLez, 0.U, dLez - aLez + 1.U)
+  // A dividend with its top bit set divided by one needs xLen
+  // iterations. Keep the carry out of the leading-zero difference.
+  val iter = Mux(aLez > dLez, 0.U, (dLez - aLez) +& 1.U)
 
   val aReg = RegInit(0.U((xLen+2).W))
   val dReg = RegInit(0.U((xLen+2).W))
   val aNorm = Cat(0.U(2.W), (unsignedAReg<<aLez)(xLen-1, 0))
   val dNorm = Cat(0.U(1.W), (unsignedDReg<<dLez)(xLen-1, 0), 0.U(1.W))
   val dNegNorm = Cat(1.U(1.W), (((~unsignedDReg).asUInt + 1.U)<<dLez)(xLen-1, 0), 0.U(1.W))
-  val iterReg = RegEnable(iter, state===s_pre)
   val zeroQReg = RegEnable(unsignedAReg < unsignedDReg, state===s_pre)
 // ---------------- compute phase ---------------
-  val cnt = RegInit(0.U(log2Up(xLen).W))
+  val cnt = RegInit(0.U(log2Ceil(xLen + 1).W))
   val cnt_next = Mux(cnt===0.U, 0.U, cnt - 1.U)
 
   val Q = RegInit(0.U(xLen.W))
@@ -73,8 +74,10 @@ class IntDivMod(xLen: Int) extends Module{
   val signedQ = Mux(qSignReg, (~commonQReg).asUInt + 1.U, commonQReg)
   val signedR = Mux(rSignReg, (~commonRReg).asUInt + 1.U, commonRReg)
   val specialQ = Mux(divByZeroReg, (-1).S(xLen.W).asUInt, Mux(overflowReg, Cat(1.U(1.W), 0.U((xLen-1).W)), 0.U(xLen.W)))
-  // divByZero|zeroDivSth -> overflow
-  val specialR = Mux(divByZeroReg||zeroQReg, rawAReg, 0.U(xLen.W))
+  // Overflow bypasses s_pre, so zeroQReg may describe the previous
+  // request. Only overflow produces a zero special remainder. A zero
+  // divisor or a smaller dividend leaves the original dividend intact.
+  val specialR = Mux(overflowReg, 0.U(xLen.W), rawAReg)
 
   io.out.bits.q := Mux(divByZeroReg||zeroQReg||overflowReg, specialQ, signedQ)
   io.out.bits.r := Mux(divByZeroReg||zeroQReg||overflowReg, specialR, signedR)
