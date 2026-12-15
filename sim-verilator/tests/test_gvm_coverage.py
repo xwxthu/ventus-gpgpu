@@ -93,6 +93,17 @@ class CoverageTests(unittest.TestCase):
             self.check_counts(row, event="fatal_mismatch", store_enabled=True, store_selected=0)
             self.assertIn("gvmref_get_last_store", row["detail"])
 
+    def test_extended_scalar_destinations(self):
+        for backend in BACKENDS:
+            for case, skipped, failed in (("xreg_match", 2, 0), ("xreg_value", 2, 510), ("xreg_index", 0, 512)):
+                with self.subTest(backend=backend, case=case):
+                    row = self.summary(backend, case)
+                    self.check_counts(row["totals"], tracked=512, retired=512, skipped_x0=skipped,
+                                      compared=512-skipped, failed=failed, pending=0, unknown=0)
+            for case in ("xreg_prefix", "xreg_ref"):
+                row = self.summary(backend, case, "fatal_mismatch")
+                self.assertIn("inconsistent scalar REF", row["detail"])
+
     def test_loads(self):
         for backend in BACKENDS:
             row = self.summary(backend, "loads")

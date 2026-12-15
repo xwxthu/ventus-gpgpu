@@ -376,11 +376,8 @@ void gvm_t::getDutInsnDispatch() {
     d.done = 0;
     d.retired = 0;
     d.single_insn_cmp.care = isInsnCareCached(item.insn, single_insn_cmp_care_insns, single_cmp_care_cache);
-    const bool scalar_single_cmp_care =
-        isInsnCareCached(item.insn, scalar_single_insn_cmp_care_insns, scalar_single_cmp_care_cache);
-    if (scalar_single_cmp_care && getInsnRd(item.insn) == 0) {
-      d.single_insn_cmp.care = false;
-    }
+    // Preserve the writeback until REF supplies the destination extension.
+    // A zero rd field in the dispatched word can also denote x32, x64, ...
     const bool sw = gvm_store::enabled() && gvm_store::is_sw(item.insn);
     if (sw) {
       d.care = true;
@@ -410,9 +407,7 @@ void gvm_t::getDutInsnDispatch() {
       } else {
         warp->insns[d.dispatch_id] = d;
         if (coverage) {
-          coverage->opcode(d.insn).dispatch(
-              d.care, d.single_insn_cmp.care, scalar_single_cmp_care && getInsnRd(d.insn) == 0, false
-          );
+          coverage->opcode(d.insn).dispatch(d.care, d.single_insn_cmp.care, false, false);
         }
         if (sw) {
           warp->stores.try_emplace(d.dispatch_id);
@@ -907,11 +902,13 @@ void gvm_t::stepRef() {
 
       auto& cur_insn = warp_it->second.insns[warp_it->second.next_retire_dispatch_id];
 
+      uint32_t prefix = 0;
       if (cur_insn.extended) {
         if (!step_ref_until_insn(item.software_wg_id, item.software_warp_id, &gvmref_step_return_info)) { // 跳过 regext
           setFatalMismatch("REF reached done while skipping extended instruction");
           return;
         }
+        prefix = gvmref_step_return_info.insn;
       }
 
       // 确认 DUT 与 REF 的 PC 一致
@@ -957,6 +954,34 @@ void gvm_t::stepRef() {
         }
       }
       // assert(next2_gvmref_pc != next_gvmref_pc); // REF 的 PC 应当已经更新
+
+      auto& cmp = cur_insn.single_insn_cmp;
+      if (cmp.care && getInsnRd(cur_insn.insn) == 0 &&
+          isInsnCareCached(cur_insn.insn, scalar_single_insn_cmp_care_insns, scalar_single_cmp_care_cache)) {
+        const auto& ref = gvmref_step_return_info.insn_result;
+        const auto dest = gvm_compare::scalar_destination(prefix, gvmref_step_return_info.insn);
+        if ((cur_insn.extended && !gvm_compare::is_register_prefix(prefix)) ||
+            gvmref_step_return_info.insn != cur_insn.insn ||
+            (ref.insn_type == XREG && ref.xreg_result.reg_idx != dest)) {
+          setFatalMismatch(fmt::format("inconsistent scalar REF destination at pc 0x{:08x}, prefix 0x{:08x}, "
+                                       "dut_insn 0x{:08x}, ref_insn 0x{:08x}", cur_insn.pc, prefix,
+                                       cur_insn.insn, gvmref_step_return_info.insn));
+          return;
+        }
+        // Only discard an actual x0 write. A wrong DUT target (in either
+        // direction) must reach the ordinary type / register comparison.
+        if (dest == 0 && ref.insn_type == DONT_CARE && cmp.dut_done &&
+            cmp.dut_result.insn_type == InsnType::XREG && cmp.dut_result.xreg_result.reg_idx == 0) {
+          cmp.care = false;
+          cmp.cmp_pass = 1;
+          warp_it->second.pending_single_insn_cmp_dispatch_ids.erase(cur_insn.dispatch_id);
+          if (coverage) {
+            auto& bin = coverage->opcode(cur_insn.insn);
+            --bin.pics;
+            ++bin.skipped_x0;
+          }
+        }
+      }
 
       if (gvm_store::enabled() && gvm_store::is_sw(cur_insn.insn)) {
         checkScalarStore(warp_it->second, cur_insn, gvmref_step_return_info);

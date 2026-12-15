@@ -5,6 +5,17 @@
 #include <cstdint>
 
 namespace gvm_compare {
+// REGEXT and REGEXTI share imm[2:0] as rd[7:5]. The other extension
+// fields can be nonzero even when the true destination is still x0.
+inline bool is_register_prefix(uint32_t word) {
+    const auto op = word & 0x707fu;
+    return op == 0x200bu || op == 0x300bu;
+}
+
+inline uint32_t scalar_destination(uint32_t prefix, uint32_t insn) {
+    return (((prefix >> 20) & 7u) << 5) | ((insn >> 7) & 31u);
+}
+
 // CSR.scala implements only MIE and MPIE as writable state. MPP is tied to 3,
 // and all other DUT bits are tied to zero. Spike owns its own extension state.
 inline constexpr uint32_t mstatus_live = (1u << 3) | (1u << 7);

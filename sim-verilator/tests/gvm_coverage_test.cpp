@@ -48,7 +48,7 @@ void gvmref_step(uint32_t, uint32_t, gvmref_step_return_info_t* ret) {
     ret->insn_executed = 1;
     ret->insn = reply.insn;
     ret->insn_result.insn_type = reply.type;
-    ret->insn_result.xreg_result = { reply.value, 1 };
+    ret->insn_result.xreg_result = { reply.value, reply.index };
     ret->insn_result.vreg_result = { { reply.value, reply.value }, reply.index, reply.mask };
     if (!reply.stall)
         next_pc += 4;
@@ -82,7 +82,30 @@ int main(int argc, char** argv) {
     g_warp_xreg_init_data.push_back({ 0, 0, { 0 } });
     g_warp_vreg_init_data.push_back({ 0, 0, { { 0, 0 } } });
     tick();
-    if (scenario == "mixed") {
+    if (scenario.starts_with("xreg_")) {
+        uint32_t id = 0;
+        for (uint32_t opcode : { 0x200bu, 0x300bu }) {
+            for (uint32_t dest = 0; dest < 256; ++dest, ++id) {
+                // Exercise source-only extensions at dest=0. Use the same
+                // main word for x0, x32, ... and vary only prefix bits 22:20.
+                const auto word = 0x00100013u | ((dest & 31u) << 7);
+                auto prefix = opcode | (1u << 23) | ((dest >> 5) << 20);
+                dispatch(id, word, true);
+                scalar(id, word, scenario == "xreg_value" ? 2 : 1);
+                auto target = dest;
+                if (scenario == "xreg_index") target ^= 32u; // includes both x32 -> x0 and x0 -> x32
+                g_xreg_wb_data.back().reg_idx = target;
+                next_pc -= 4;
+                if (scenario == "xreg_prefix") prefix = 0x13;
+                if (scenario == "xreg_ref") prefix |= 1u << 20;
+                replies = { {prefix}, {word, dest || scenario == "xreg_ref" ? XREG : DONT_CARE, 1, false, dest} };
+                tick();
+                assert(replies.empty());
+            }
+        }
+        dispatch(id, END);
+        tick();
+    } else if (scenario == "mixed") {
         uint32_t id = 0;
         for (auto insn : { ADDI, X0, VADD, VADD, VADD, VFADD, ADDI, ADDI, STORE, ADDI, ADDI })
             dispatch(id++, insn);
