@@ -27,6 +27,7 @@
 
 #ifdef ENABLE_GVM
 #include "gvm.hpp"
+extern "C" void c_GvmDutAtomicCommit(int, int, int);
 #endif // ENABLE_GVM
 
 constexpr uint64_t HALF_CYCLE_TIME = 5;
@@ -53,8 +54,10 @@ static void cleanup() {
 #ifdef ENABLE_GVM
         sim->gvm.finishCoverage("process_exit");
 #endif
+#if VM_TRACE
         if (sim->tfp)
             sim->tfp->close(); // save waveform to file
+#endif
         // No need to delete tfp, the process is exiting
         // delete sim->tfp; // This will cause segfault sometimes, why?
         sim->tfp = nullptr;
@@ -113,7 +116,7 @@ inline constexpr uint8_t L1D_PARAM_NONCACHE = 0x2;   // 不缓存读出/写入
 inline constexpr uint8_t L1D_PARAM_INVALIDATE = 0x0; // 全局无效化
 inline constexpr uint8_t L1D_PARAM_FLUSH = 0x1;      // 全局冲刷
 inline constexpr uint8_t L1D_PARAM_FENCE = 0x2;      // 等待MSHR清空
-inline constexpr uint8_t L1D_PARAM_ATOMIC_SWAP = 16;
+inline constexpr uint8_t L1D_PARAM_ATOMIC_SWAP = 15;
 inline constexpr uint8_t L1D_PARAM_ATOMIC_ADD = 0;
 inline constexpr uint8_t L1D_PARAM_ATOMIC_XOR = 1;
 inline constexpr uint8_t L1D_PARAM_ATOMIC_OR = 2;
@@ -202,7 +205,7 @@ void ventus_rtlsim_t::constructor(const ventus_rtlsim_config_t* config_) {
     contextp = new VerilatedContext;
     contextp->debug(0);
     contextp->randReset(0);
-    contextp->traceEverOn(true);
+    contextp->traceEverOn(VM_TRACE);
 
     // init logger
     try {
@@ -276,6 +279,7 @@ void ventus_rtlsim_t::constructor(const ventus_rtlsim_config_t* config_) {
     pmu_snapshot.inst_class.resize(pmu_num_sm);
 
     // waveform traces (FST)
+#if VM_TRACE
     if (config.waveform.enable) {
         tfp = new VerilatedFstC;
         dut->trace(tfp, config.waveform.levels);
@@ -294,6 +298,9 @@ void ventus_rtlsim_t::constructor(const ventus_rtlsim_config_t* config_) {
     } else {
         tfp = nullptr;
     }
+#else
+    tfp = nullptr;
+#endif
     g_instances.push_back(this); // for cleanup at exit
 
     // get ready to run
@@ -424,10 +431,47 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
                         }
                     }
                 }
+            } else if (req->opcode == L1D_OPCODE_ATOMIC) {
+                // get_dcache_req() returns SM requests in a stable order. The
+                // unbuffered read-modify-write is one indivisible host action.
+                const paddr_t address = paddr_base + (req->blockOffset[0] << 2);
+                uint32_t old = 0;
+                if (req->mask.count() != 1 || !req->mask[0] || req->wordOffset1H[0] != 15 ||
+                    !pmem->read(address, &old, sizeof(old))) {
+                    SPDLOG_LOGGER_ERROR(logger, "Invalid scalar AMO.W at {:#x}", address);
+                    sim_got_error = true;
+                    continue;
+                }
+                const uint32_t rhs = req->data[0];
+                uint32_t value;
+                switch (req->param) {
+                case L1D_PARAM_ATOMIC_ADD: value = old + rhs; break;
+                case L1D_PARAM_ATOMIC_SWAP: value = rhs; break;
+                case L1D_PARAM_ATOMIC_XOR: value = old ^ rhs; break;
+                case L1D_PARAM_ATOMIC_OR: value = old | rhs; break;
+                case L1D_PARAM_ATOMIC_AND: value = old & rhs; break;
+                case L1D_PARAM_ATOMIC_MIN: value = std::min(int32_t(old), int32_t(rhs)); break;
+                case L1D_PARAM_ATOMIC_MAX: value = std::max(int32_t(old), int32_t(rhs)); break;
+                case L1D_PARAM_ATOMIC_MINU: value = std::min(old, rhs); break;
+                case L1D_PARAM_ATOMIC_MAXU: value = std::max(old, rhs); break;
+                default:
+                    SPDLOG_LOGGER_ERROR(logger, "Unsupported AMO.W param {}", req->param);
+                    sim_got_error = true;
+                    continue;
+                }
+                if (!pmem->write(address, &value, sizeof(value))) {
+                    SPDLOG_LOGGER_ERROR(logger, "Failed AMO.W at {:#x}", address);
+                    sim_got_error = true;
+                    continue;
+                }
+#ifdef ENABLE_GVM
+                c_GvmDutAtomicCommit(address, old, value);
+#endif
+                req->data[0] = old;
             } else if (req->opcode == L1D_OPCODE_CACHEOP) {
                 // do nothing as here is no cache
                 req.reset();
-            } else { // TODO: not support atomic and cache flush yet
+            } else {
                 SPDLOG_LOGGER_ERROR(logger, "Unsupported dcache request opcode {}, TODO", req->opcode);
                 sim_got_error = true;
                 assert(0);
@@ -650,8 +694,10 @@ void ventus_rtlsim_t::destructor(bool snapshot_rollback_forcing) {
         }
     }
 
+#if VM_TRACE
     if (tfp)
         tfp->close();
+#endif
     dut->final();                  // Final model cleanup
     contextp->statsPrintSummary(); // Final simulation summary
 
@@ -668,8 +714,10 @@ void ventus_rtlsim_t::destructor(bool snapshot_rollback_forcing) {
 
     delete dut;
     delete cta;
+#if VM_TRACE
     if (tfp)
         delete tfp;
+#endif
     dut = nullptr;
     cta = nullptr;
     tfp = nullptr;
@@ -739,6 +787,7 @@ void ventus_rtlsim_t::snapshot_fork() {
             "SNAPSHOT is activated, sim_time = {}, origin process exited at time {}", contextp->time(),
             snapshots.main_exit_time
         );
+#if VM_TRACE
         // create a new waveform dump file
         //  delete tfp;             // Cannot do this, or it will block the process
         //  (maybe because Vdut.fst was already closed in the parent process?)
@@ -751,6 +800,10 @@ void ventus_rtlsim_t::snapshot_fork() {
             config.snapshot.filename = "logs/ventus_rtlsim.snapshot.fst";
         }
         tfp->open(config.snapshot.filename);
+#else
+        logger->critical("snapshot replay requires a TRACE=1 library");
+        std::exit(EXIT_FAILURE);
+#endif
     }
 }
 
@@ -789,6 +842,7 @@ void ventus_rtlsim_t::snapshot_kill_all() {
 }
 
 void ventus_rtlsim_t::waveform_dump() const {
+#if VM_TRACE
     // snapshot child process always enables waveform dump
     bool is_snapshot = config.snapshot.enable && snapshots.is_child;
     if (!config.waveform.enable && !is_snapshot)
@@ -799,6 +853,7 @@ void ventus_rtlsim_t::waveform_dump() const {
     if (is_snapshot || time >= config.waveform.time_begin && time < config.waveform.time_end) {
         tfp->dump(time);
     }
+#endif
 }
 
 void ventus_rtlsim_t::dut_reset() const {

@@ -454,17 +454,17 @@ object IDecodeLUT_VL{
 object IDecodeLUT_A{ //The last element of the list indicates whether the instruction is atomic.
   import IDecode._
   val table= Array(
-    LR_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_X,A1_RS1,IMM_X,MEM_W,FN_ADD,N,M_XRD,N,N,N,N,N,N,Y,N,N,N,Y),
-    SC_W ->     List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_ADD,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOSWAP_W-> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_SWAP,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOADD_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_AMOADD,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOXOR_W-> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_XOR,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOAND_W-> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_AND,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOOR_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_OR,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOMIN_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_MIN,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOMAX_W ->List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_MAX,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
-    AMOMINU_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_MINU,N,M_XWR,Y,N,N,N,N,N,Y,N,N,N,Y),
-    AMOMAXU_W ->List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_RS2,A1_RS1,IMM_X,MEM_W,FN_MAXU,N,M_XWR,Y,N,N,N,N,N,Y,N,N,N,Y)
+    // Scalar AMO.W uses rs1 as a byte address, rs2 as store data. Only
+    // relaxed operations are selected below. LR/SC need a reservation protocol.
+    AMOSWAP_W-> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_SWAP,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOADD_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_AMOADD,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOXOR_W-> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_XOR,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOAND_W-> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_AND,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOOR_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_OR,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOMIN_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_MIN,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOMAX_W ->List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_MAX,N,M_XWR,N,N,N,N,N,N,Y,N,N,N,Y),
+    AMOMINU_W -> List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_MINU,N,M_XWR,Y,N,N,N,N,N,Y,N,N,N,Y),
+    AMOMAXU_W ->List(N,N,N,B_N,N,N,CSR.N,N,A3_SD,A2_X,A1_RS1,IMM_X,MEM_W,FN_MAXU,N,M_XWR,Y,N,N,N,N,N,Y,N,N,N,Y)
   )
 }
 object IDecodeLUT_VC{
@@ -559,11 +559,13 @@ class InstrDecodeV2 extends Module {
   }
 
   val ctrlSignals = (0 until num_fetch).map( i => {
-    val lut = Seq(IDecodeLUT_IMF.table, IDecodeLUT_V.table, IDecodeLUT_VL.table, IDecodeLUT_VC.table).map { t =>
+    val lut = Seq(IDecodeLUT_IMF.table, IDecodeLUT_V.table, IDecodeLUT_VL.table, IDecodeLUT_VC.table, IDecodeLUT_A.table).map { t =>
       ListLookup(io.inst(i), IDecode.default, t)
     }
     ListLookup(io.inst(i)(6, 0), lut(0),
       Array(
+        BitPat("b0101111") -> List.tabulate(lut(4).length)(j =>
+          Mux(io.inst(i)(26,25).orR, IDecode.default(j), lut(4)(j))),
         BitPat("b1110010") -> lut(0),  //CSRRSV
         BitPat("b1010111") -> lut(1),
         BitPat("b1111011") -> lut(2),

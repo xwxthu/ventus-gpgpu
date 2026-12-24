@@ -56,7 +56,7 @@ import MemboxS.SimpleTest.x
       when(a_param === TLAParam_LogicAnd ) { result := a_data & newData 
       }.elsewhen(a_param === TLAParam_LogicOr) { result := a_data | newData 
       }.elsewhen(a_param === TLAParam_LogicXor) { result := a_data ^ newData 
-      }.elsewhen(a_param === TLAParam_LogicSwap) { result := newData }
+      }.elsewhen(a_param === TLAParam_LogicSwap) { result := a_data }
     }.otherwise {
       result := a_data
     }
@@ -198,7 +198,7 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   val memRsp_m = Wire(new TLBundleD_lite_plus(params_in))
   val SCFailRsp = Wire(new TLBundleD_lite_plus(params_in))
   val memReq_m = Wire(new TLBundleA_lite_custom(params_in))
-  val idle :: issueGet :: issuePut :: Nil = Enum(3)
+  val idle :: issueGet :: issueWrite :: issuePut :: Nil = Enum(4)
   val state = RegInit(idle)
   val nextState = Wire(UInt(2.W))
   // modules
@@ -228,9 +228,11 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   atomicDataInMask.io.mask := io.L12ATUmemReq.bits.mask
   val L2DataInMask = Module(new maskdata(dcache_BlockWords, xLen, BytesOfWord))
   L2DataInMask.io.din := io.L22ATUmemRsp.bits.data
-  L2DataInMask.io.mask := atomicL2Req.mask
+  L2DataInMask.io.mask := atomicReq.a_mask.asUInt
+  val priorWord = Reg(UInt(xLen.W))
+  val returnSource = Reg(UInt(params_in.source_bits_custom.W))
   val atomicDataOutMask = Module(new putdata(dcache_BlockWords, xLen,BytesOfWord))
-  val atomicOpResult = atomicReq.computeAtomicResult(L2DataInMask.io.dout)
+  val atomicOpResult = atomicReq.computeAtomicResult(priorWord)
   atomicDataOutMask.io.din := atomicOpResult
   atomicDataOutMask.io.mask := atomicReq.a_mask.asUInt
   val atomicOpResultDataPut = atomicDataOutMask.io.dout
@@ -281,6 +283,17 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
 
   
 
+  if (top.parameters.GVM_ENABLED) {
+    val post = Module(new gvm.GvmDutAtomicCommit)
+    val i = PriorityEncoder(VecInit(atomicReq.a_mask.map(_.orR)).asUInt)
+    post.io.clock := clock
+    post.io.reset := reset.asBool
+    post.io.fire := state === issueWrite && io.ATU2L2memReq.fire
+    post.io.address := atomicL2Req.address + (i << 2)
+    post.io.old := priorWord
+    post.io.data := atomicL2Req.data.asTypeOf(Vec(dcache_BlockWords, UInt(xLen.W)))(i)
+  }
+
   // ----- atomic FSM -----
   state := nextState
   nextState := idle
@@ -292,12 +305,12 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   switch(state){
     is(idle){
       memRspAtomicReady := false.B
-      when(isAtomicRequest(io.L12ATUmemReq.bits) && io.L12ATUmemReq.valid && io.ATU2L2memReq.ready){
+      when(isAtomicRequest(io.L12ATUmemReq.bits) && io.L12ATUmemReq.valid && !LRhitInfWrite && io.ATU2L2memReq.ready){
         nextState := issueGet
       }.otherwise{
         nextState := idle
       }
-      atomicReqValid      := isAtomicRequest(io.L12ATUmemReq.bits) && io.L12ATUmemReq.valid
+      atomicReqValid      := isAtomicRequest(io.L12ATUmemReq.bits) && io.L12ATUmemReq.valid && !LRhitInfWrite
       atomicReq.a_addr    := io.L12ATUmemReq.bits.address
       atomicReq.a_mask    := io.L12ATUmemReq.bits.mask.asTypeOf(Vec(dcache_BlockWords, UInt(BytesOfWord.W)))
       atomicReq.a_data    := atomicDataInMask.io.dout
@@ -308,46 +321,41 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
       atomicL2Req.mask    := io.L12ATUmemReq.bits.mask
       atomicL2Req.param   := 0.U
       atomicL2Req.data    := DontCare
-      atomicL2Req.source  := Cat("b11".U,0.U(InfWriteEntryBits.W),io.L12ATUmemReq.bits.source)
-      atomicL2Req.source  := Cat("b11".U,0.U(InfWriteEntryBits.W),io.L12ATUmemReq.bits.source)   
-      when(nextState === issueGet){ 
-       memRspAtomicReady := true.B           
+      atomicL2Req.source  := Cat("b11".U, 0.U(InfWriteEntryBits.W), io.L12ATUmemReq.bits.source)
+    }
+    // Keep the response word and source until the masked PUT is acknowledged.
+    // Separate handshakes ensure a stalled L1 cannot duplicate a PUT and a
+    // stalled L2 cannot discard a GET response or release the core early.
+    is(issueGet) {
+      nextState := issueGet
+      memRspAtomicReady := true.B
+      when(io.L22ATUmemRsp.fire && isAtomicResponse(io.L22ATUmemRsp.bits)) {
+        priorWord := L2DataInMask.io.dout
+        returnSource := io.L22ATUmemRsp.bits.source
+        nextState := issueWrite
       }
     }
-    is(issueGet){
-      when(io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits)) && io.ATU2L2memReq.ready && io.ATU2L1memRsp.ready){
-        nextState := issuePut
-    }.otherwise{
-      nextState := issueGet
+    is(issueWrite) {
+      atomicReqValid := true.B
+      atomicL2Req.opcode := TLAOp_PutPart
+      atomicL2Req.address := atomicReq.a_addr
+      atomicL2Req.mask := atomicReq.a_mask.asUInt
+      atomicL2Req.param := 0.U
+      atomicL2Req.data := atomicOpResultDataPut
+      atomicL2Req.source := returnSource
+      nextState := Mux(io.ATU2L2memReq.fire, issuePut, issueWrite)
     }
-    memRspAtomicReady := io.ATU2L1memRsp.ready
-    
-    atomicReqValid := io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits))
-    atomicL1Rsp.opcode  := 1.U
-    atomicL1Rsp.data    := io.L22ATUmemRsp.bits.data
-    atomicL1Rsp.source  := io.L22ATUmemRsp.bits.source.tail(2+InfWriteEntryBits)
-    atomicL1Rsp.param   := 2.U //indicate atomic Rsp
-
-    atomicL2Req.opcode  := TLAOp_PutPart
-    atomicL2Req.address := atomicReq.a_addr
-    atomicL2Req.mask    := atomicReq.a_mask.asUInt
-    atomicL2Req.param   := 0.U
-    atomicL2Req.data    := atomicOpResultDataPut
-    atomicL2Req.source  := io.L22ATUmemRsp.bits.source
-    atomicRspValid := io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits)) && io.ATU2L2memReq.ready
-  //  when(nextState === issuePut){
-  //    atomicRspValid := true.B
-  //}
-}
-  is(issuePut){
-    when(io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits))){
-      nextState := idle
-    }.otherwise{
-      nextState := issuePut
+    is(issuePut) {
+      atomicRspValid := io.L22ATUmemRsp.valid && isAtomicResponse(io.L22ATUmemRsp.bits)
+      atomicL1Rsp.opcode := 1.U
+      // Only the selected word is consumed by the scalar AMO's SMSHR.
+      atomicL1Rsp.data := Fill(dcache_BlockWords, priorWord)
+      atomicL1Rsp.source := returnSource.tail(2 + InfWriteEntryBits)
+      atomicL1Rsp.param := 2.U
+      memRspAtomicReady := io.ATU2L1memRsp.ready
+      nextState := Mux(atomicRspValid && io.ATU2L1memRsp.ready, idle, issuePut)
     }
-    memRspAtomicReady := true.B
   }
-}
 // memReq handler
   SCFailRsp_valid := false.B
   memReq_s_ready := io.ATU2L2memReq.ready
@@ -362,7 +370,13 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   resTabMask := VecInit(Seq.fill(dcache_BlockWords)(0.U(BytesOfWord.W)))
   val memReq_s_fire = memReq_s_ready && io.L12ATUmemReq.valid
   when(io.L12ATUmemReq.valid && !atomicReqValid ){ // continue issue request when L2 req is not occupied by atomic req
-    when(io.L12ATUmemReq.bits.opcode === TLAOp_Get){ // read and LR
+    // The unit holds a single AMO and owns its entire cache line until
+    // PUT acknowledgement. Never pass a second AMO through as a plain L2
+    // request, even if the requests touch disjoint lines.
+    when(isAtomicRequest(io.L12ATUmemReq.bits) || ReqhitAtomicReq) {
+      memReq_s_ready := false.B
+      memReq_m_valid := false.B
+    }.elsewhen(io.L12ATUmemReq.bits.opcode === TLAOp_Get){ // read and LR
       memReq_s_ready := io.ATU2L2memReq.ready
       memReq_m_valid := true.B
       a_source_up := 0.U

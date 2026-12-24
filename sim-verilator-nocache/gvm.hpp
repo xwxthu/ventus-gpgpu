@@ -59,6 +59,10 @@ private:
   void getDutInsnDispatch(); // 添加新指令条目
   void getDutInsnFinish();
   void getDutScalarStores();
+  gvm_effects::state effects;
+  void getDutEffects();
+  void checkEffect(dut_active_warp_t& warp, insn_t& insn, const gvmref_step_return_info_t& step,
+                   uint32_t prefix, uint32_t operand);
   bool unexpectedStoreCompletion(const dut_active_warp_t& warp, const insn_t& insn, const char* source);
   void checkScalarStore(dut_active_warp_t& warp, insn_t& insn, const gvmref_step_return_info_t& step);
   void releaseWarp(dut_active_warp_t* warp);

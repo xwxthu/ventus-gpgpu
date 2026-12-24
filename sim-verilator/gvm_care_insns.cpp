@@ -3,6 +3,15 @@
 #include <vector>
 
 #define SCALAR_SINGLE_CMP_INSNS \
+  {0xf800707f, 0x0000202f, "AMOADD.W"            },\
+  {0xf800707f, 0x0800202f, "AMOSWAP.W"           },\
+  {0xf800707f, 0x2000202f, "AMOXOR.W"            },\
+  {0xf800707f, 0x4000202f, "AMOOR.W"             },\
+  {0xf800707f, 0x6000202f, "AMOAND.W"            },\
+  {0xf800707f, 0x8000202f, "AMOMIN.W"            },\
+  {0xf800707f, 0xa000202f, "AMOMAX.W"            },\
+  {0xf800707f, 0xc000202f, "AMOMINU.W"           },\
+  {0xf800707f, 0xe000202f, "AMOMAXU.W"           },\
   {0x0000007f, 0x00000037, "LUI"                 },\
   {0x0000007f, 0x00000017, "AUIPC"               },\
   {0x0000007f, 0x0000006f, "JAL"                 },\

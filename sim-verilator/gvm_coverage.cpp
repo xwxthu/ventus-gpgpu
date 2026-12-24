@@ -120,7 +120,7 @@ void gvm_coverage_t::finish(const char* event, const char* detail) noexcept {
             { "ref_calls", ref_calls },
             { "ref_executed", ref_executed },
             { "ref_no_result", ref_no_result },
-            { "store_enabled", gvm_store::enabled() },
+            { "store_enabled", gvm_store::enabled() || gvm_effects::enabled() },
             { "store_selected", store_selected },
             { "store_compared", store_compared },
             { "store_failed", store_failed },
@@ -132,6 +132,17 @@ void gvm_coverage_t::finish(const char* event, const char* detail) noexcept {
             { "totals", totals },
             { "by_opcode", by_opcode },
         };
+        if (gvm_effects::enabled()) {
+            summary["effect_protocol_errors"] = effect_protocol_errors;
+            for (unsigned i = 1; i < effect_counts.size(); ++i) {
+                const auto& bin = effect_counts[i];
+                summary["effects"][gvm_effects::names[i]] = {
+                    {"selected", bin.selected}, {"compared", bin.compared}, {"failed", bin.failed},
+                    {"pending", bin.selected - bin.compared}, {"beats", bin.beats},
+                    {"lanes", bin.lanes}, {"shared_beats", bin.shared_beats}
+                };
+            }
+        }
         if (detail)
             summary["detail"] = detail;
         append_line(path, summary.dump() + "\n");

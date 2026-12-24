@@ -164,7 +164,7 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
                         reg_save.in2(x),
                         x.asUInt*reg_save.in2(x))
                     ),
-                    reg_save.in1(0) + reg_save.in2(0)
+                    Mux(reg_save.ctrl.atomic, reg_save.in1(0), reg_save.in1(0) + reg_save.in2(0))
                   )
                 )
     is_shared(x) := !reg_save.mask(x) || ( addr(x) >= LDS_BASE.U(32.W) && addr(x) < (LDS_BASE.U(32.W) + sharedmemory_maxsize) )
@@ -327,6 +327,37 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
     probe.io.is_write := Mux(sharedFire, lds.isWrite, dc.opcode === 1.U && !dc.isKernelFlush)
     probe.io.lane_active := Mux(sharedFire, ldsMask, dcMask) === 1.U
     probe.io.shared := sharedFire
+
+    val effects = Module(new gvm.GvmDutMemoryEffect)
+    val isStore = Seq(Instructions.SB, Instructions.SH, Instructions.SW, Instructions.VSB_V,
+      Instructions.VSH_V, Instructions.VSW_V, Instructions.VSB12_V, Instructions.VSH12_V,
+      Instructions.VSW12_V, Instructions.VSE32_V, Instructions.VSSE32_V,
+      Instructions.VSOXEI32_V).map(p => info.inst === p).reduce(_ || _)
+    effects.io.clock := clock
+    effects.io.reset := reset.asBool
+    effects.io.fire := (isStore || info.inst(6,0) === "h2f".U) && !is_flush && (io.to_dcache.fire || sharedFire)
+    effects.io.sm := info.sm_id.pad(32)
+    effects.io.warp := reg_save.ctrl.wid.pad(32)
+    effects.io.pc := info.pc
+    effects.io.inst := info.inst
+    effects.io.id := info.dispatch_id.get
+    effects.io.last := !mask_next.asUInt.orR
+    effects.io.shared := sharedFire
+    effects.io.mask := Mux(sharedFire, ldsMask, dcMask).pad(32)
+    effects.io.kind := Mux(sharedFire, lds.isWrite.asUInt, dc.opcode).pad(32)
+    effects.io.param := Mux(sharedFire, 0.U, dc.param).pad(32)
+    effects.io.addresses := VecInit((0 until num_thread).map { i =>
+      val local = LDS_BASE.U(xLen.W) + Cat(lds.setIdx, lds.perLaneAddr(i).blockOffset, wordBase)
+      Mux(sharedFire, local, Cat(dc.tag, dc.setIdx, dc.perLaneAddr(i).blockOffset, wordBase))
+    }).asUInt.pad(1024)
+    effects.io.strobes := VecInit((0 until num_thread).map { i =>
+      Mux(sharedFire, lds.perLaneAddr(i).wordOffset1H, dc.perLaneAddr(i).wordOffset1H)
+    }).asUInt.pad(128)
+    effects.io.data := Mux(sharedFire, lds.data.asUInt, dc.data.asUInt).pad(1024)
+  }
+  // The shared-memory port carries only a write bit, not an AMO operation.
+  when(state === s_save && reg_save.ctrl.atomic) {
+    assert(!all_shared && addr(0)(1,0) === 0.U, "AMO.W requires an aligned global address")
   }
   // End of Addr Logic
 
@@ -416,11 +447,8 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
         reg_save.ctrl.mem_cmd := 1.U
       }.elsewhen(io.from_fifo.fire){ // Next: s_save
         reg_save := io.from_fifo.bits   // save data
-        when(io.from_fifo.bits.ctrl.atomic){
-          reg_save.ctrl.aq := true.B
-        }.otherwise{
-          reg_save.ctrl.aq:=io.from_fifo.bits.ctrl.aq
-        }
+        // Do not inject a cache-control request with the AMO's MSHR tag.
+        // Its acknowledgement would be mistaken for the AMO return value.
         reg_save.mask := Mux(io.from_fifo.bits.ctrl.isvec, io.from_fifo.bits.mask, VecInit((1.U(num_thread.W)).asBools))
       }.otherwise{reg_save := RegInit(0.U.asTypeOf(new vExeData))}
     }

@@ -14,13 +14,14 @@
 #include "../../spike/gvmref/gvmref_interface.h"
 #include "gvm_global_var.hpp"
 #include "gvm.hpp"
+#include "ventus_rtlsim.h"
 #include "../sim-verilator/gvm_compare.hpp"
 #include "../sim-verilator/gvm_store_check.hpp"
 #include "../sim-verilator/gvm_mma.hpp"
 #include "gvm_structs.hpp"
 #include "../sim-verilator/gvm_policy.hpp"
 extern "C" int gvmref_release_warp(uint32_t, uint32_t) __attribute__((weak));
-#include "ventus_rtlsim.h"
+#include "../sim-verilator/gvm_effects_check.hpp"
 #include <bitset>
 #include <array>
 #include "gvm_macro.h"
@@ -223,6 +224,12 @@ void gvm_t::finishCoverage(const char* event) noexcept {
                    warp.sm_id, warp.hardware_warp_id, id, writes.size());
     }
   }
+  if (gvm_effects::enabled() && std::strcmp(event, "finish") == 0 &&
+      (!effects.active.empty() || !effects.linearized.empty())) {
+    std::fprintf(stderr, "GVM ERROR[EFFECT_PENDING]: pending=%zu unmatched_atomic_addresses=%zu\n",
+                 effects.active.size(), effects.linearized.size());
+    if (coverage) ++coverage->effect_protocol_errors;
+  }
   if (coverage) coverage->finish(event);
   if (gvm_coverage_t::drainEnabled() && std::strcmp(event, "finish") == 0) {
     for (const auto& [key, warp] : dut_active_warps) {
@@ -243,7 +250,11 @@ void gvm_t::finishCoverage(const char* event) noexcept {
 }
 
 void gvm_t::getDut() {
-  if (gvm_store::enabled() && !gvmref_get_last_store) {
+  if (gvm_effects::enabled() && (!gvmref_get_write_lanes || !gvmref_get_csr_after || !gvmref_get_xreg)) {
+    setFatalMismatch("VENTUS_GVM_EFFECTS=1 requires Spike commit-log, CSR and register accessors");
+    return;
+  }
+  if (gvm_store::enabled() && !gvm_effects::enabled() && !gvmref_get_last_store) {
     setFatalMismatch("VENTUS_GVM_STORE=1 requires a Spike library with gvmref_get_last_store");
   }
   if (!pending_step && g_cta2warp_data.empty() && g_insn_dispatch_data.empty()
@@ -410,10 +421,11 @@ void gvm_t::getDutInsnDispatch() {
     }
     // Preserve the writeback until REF supplies the destination extension.
     // A zero rd field in the dispatched word can also denote x32, x64, ...
-    const bool sw = gvm_store::enabled() && gvm_store::is_sw(item.insn);
+    const auto effect = gvm_effects::selected(item.insn);
+    const bool sw = !gvm_effects::enabled() && gvm_store::enabled() && gvm_store::is_sw(item.insn);
     const bool mma = gvm_mma::selected(item.insn);
     if (mma && !gvmref_get_last_vregs) setFatalMismatch("MMA requires a reference with vector group support");
-    if (sw || mma) {
+    if (sw || mma || effect != gvm_effects::kind::none) {
       d.care = true;
       d.single_insn_cmp.care = true;
     }
@@ -445,6 +457,12 @@ void gvm_t::getDutInsnDispatch() {
         }
         if (mma) {
           warp->mma[d.dispatch_id].reserve(gvm_mma::groups(item.insn));
+        } else if (effect != gvm_effects::kind::none) {
+          effects.active.try_emplace(gvm_effects::state::key{warp->software_wg_id, warp->software_warp_id, d.dispatch_id});
+          if (coverage) {
+            ++coverage->effect_counts[unsigned(effect)].selected;
+            coverage->store_selected += gvm_effects::store(effect);
+          }
         } else if (sw) {
           warp->stores.try_emplace(d.dispatch_id);
           if (coverage) ++coverage->store_selected;
@@ -475,6 +493,7 @@ void gvm_t::getDutInsnFinish() {
   getDutVRegWbFinish();
   getDutBarDone();
   getDutScalarStores();
+  if (gvm_effects::enabled()) getDutEffects();
 }
 void gvm_t::getDutXRegWbFinish() {
   for (const auto& item : g_xreg_wb_data) {
@@ -937,6 +956,16 @@ void gvm_t::stepRef() {
         return;
       }
 
+      const auto effect = gvm_effects::selected(cur_insn.insn);
+      uint32_t operand = 0;
+      if (effect == gvm_effects::kind::atomic) {
+        // Read before stepping: an AMO is allowed to overwrite its own rs2.
+        gvmref_xreg_t regs;
+        gvmref_get_xreg(&regs, item.software_wg_id, item.software_warp_id);
+        const uint32_t high = (prefix >> ((prefix & 0x7000u) == 0x3000u ? 23 : 26)) & 7u;
+        operand = regs.xpr[(high << 5) | ((cur_insn.insn >> 20) & 31u)];
+      }
+
       // 步进 REF 并维护 insn_t.single_insn_cmp
       if (!step_ref_until_insn(item.software_wg_id, item.software_warp_id, &gvmref_step_return_info)) {
         setFatalMismatch("REF reached done before stepping retired instruction");
@@ -964,7 +993,7 @@ void gvm_t::stepRef() {
       // assert(next2_gvmref_pc != next_gvmref_pc); // REF 的 PC 应当已经更新
 
       auto& cmp = cur_insn.single_insn_cmp;
-      if (cmp.care && getInsnRd(cur_insn.insn) == 0 &&
+      if (effect == gvm_effects::kind::none && cmp.care && getInsnRd(cur_insn.insn) == 0 &&
           isInsnCareCached(cur_insn.insn, scalar_single_insn_cmp_care_insns, scalar_single_cmp_care_cache)) {
         const auto& ref = gvmref_step_return_info.insn_result;
         const auto dest = gvm_compare::scalar_destination(prefix, gvmref_step_return_info.insn);
@@ -993,6 +1022,8 @@ void gvm_t::stepRef() {
 
       if (gvm_mma::selected(cur_insn.insn)) {
         gvm_mma::check(warp_it->second, cur_insn, prefix, gvmref_step_return_info, *logger, coverage.get());
+      } else if (effect != gvm_effects::kind::none) {
+        checkEffect(warp_it->second, cur_insn, gvmref_step_return_info, prefix, operand);
       } else if (gvm_store::enabled() && gvm_store::is_sw(cur_insn.insn)) {
         checkScalarStore(warp_it->second, cur_insn, gvmref_step_return_info);
       } else if (cur_insn.single_insn_cmp.care) {

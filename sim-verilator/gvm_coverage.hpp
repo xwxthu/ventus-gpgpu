@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gvm_effects.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -50,7 +51,7 @@ struct gvm_coverage_t {
             const char* value = std::getenv("VENTUS_GVM_DRAIN");
             return value && value[0] == '1' && value[1] == '\0';
         }();
-        return enabled;
+        return enabled || gvm_effects::enabled();
     }
 
     static bool disasmCacheEnabled() {
@@ -91,6 +92,11 @@ struct gvm_coverage_t {
     uint64_t ref_calls = 0;
     uint64_t ref_executed = 0;
     uint64_t ref_no_result = 0;
+    struct effect_counts_t {
+        uint64_t selected = 0, compared = 0, failed = 0, beats = 0, lanes = 0, shared_beats = 0;
+    };
+    std::array<effect_counts_t, 5> effect_counts{};
+    uint64_t effect_protocol_errors = 0;
     uint64_t store_selected = 0;
     uint64_t store_compared = 0;
     uint64_t store_failed = 0;

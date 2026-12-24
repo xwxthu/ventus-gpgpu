@@ -211,7 +211,7 @@ class collectorUnit extends Module{
             A3_SD -> Mux(io.control.bits.isvec, 2.U, 1.U),
             A3_FRS3 -> 1.U
           ))
-        rsTypeWire(3) := 0.U(2.W) //mask
+        rsTypeWire(3) := 2.U(2.W) // v0 uses this warp’s normal vector bank address
         customCtrlWire := io.control.bits.custom_signal_0
         rsType(0) := rsTypeWire(0)
         rsType(1) := rsTypeWire(1)
@@ -310,7 +310,7 @@ class collectorUnit extends Module{
         ready(2) := 1.U
       }.elsewhen(io.bankIn(i).bits.regOrder === 3.U) {
         (0 until num_thread).foreach(x => {
-          mask(x) := io.bankIn(i).bits.v0(0).apply(x) //this instruction is an Vector with mask, the mask is read from vector register bank
+          mask(x) := io.bankIn(i).bits.data(0)(x)
         })
         ready(3) := 1.U
       }

@@ -274,6 +274,24 @@ class CSRFile extends Module {
     BitPat(CSR.rpc)->rpc
   )
 
+  if (GVM_ENABLED) {
+    val post = Module(new gvm.GvmDutCsrEffect)
+    val info = io.ctrl.spike_info.get
+    val valid = wen && io.ctrl.inst(6,0) === "h73".U
+    val previous = RegEnable(info, valid)
+    val supported = Seq(CSR.mstatus, CSR.mie, CSR.mscratch, CSR.mepc,
+      CSR.mcause, CSR.mtval, CSR.fflags, CSR.frm, CSR.fcsr)
+    post.io.clock := clock
+    post.io.reset := reset.asBool
+    post.io.fire := RegNext(valid && supported.map(_ === csr_addr).reduce(_ || _), false.B)
+    post.io.sm := previous.sm_id.pad(32)
+    post.io.warp := RegEnable(io.ctrl.wid, valid).pad(32)
+    post.io.pc := previous.pc
+    post.io.inst := previous.inst
+    post.io.id := previous.dispatch_id.get
+    post.io.data := Lookup(previous.inst(31,20), 0.U(xLen.W), csrFile).asUInt
+  }
+
   val csrFile_v= Seq(
     BitPat(CSR.global_id_x) -> global_id_x.asUInt,
     BitPat(CSR.global_id_y) -> global_id_y.asUInt,
@@ -304,6 +322,13 @@ class CSRFile extends Module {
         OF:=csr_wdata(2)
         DZ:=csr_wdata(3)
         NV:=csr_wdata(4)
+      } .elsewhen (csr_addr === CSR.fcsr) {
+        frm := csr_wdata(7,5)
+        NV := csr_wdata(4)
+        DZ := csr_wdata(3)
+        OF := csr_wdata(2)
+        UF := csr_wdata(1)
+        NX := csr_wdata(0)
       } .elsewhen (csr_addr === CSR.frm){
         frm:=csr_wdata(2,0)
       } .elsewhen (csr_addr === CSR.mstatus) {
