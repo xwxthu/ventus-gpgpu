@@ -355,7 +355,11 @@ class CSRFile extends Module {
   when(io.CTA2csr.valid){
     //是否应该清除原有的CSR配置？
     wg_wf_count :=io.CTA2csr.bits.CTAdata.dispatch2cu_wg_wf_count
-    wf_size_dispatch :=io.CTA2csr.bits.CTAdata.dispatch2cu_wf_size_dispatch
+    // NUMT is the allocation width, including padding in a multi-warp group.
+    // The short last warp still uses its dispatched count for its active mask.
+    val dispatch = io.CTA2csr.bits.CTAdata
+    wf_size_dispatch := Mux(dispatch.dispatch2cu_wg_wf_count === 1.U,
+      dispatch.dispatch2cu_wf_size_dispatch, num_thread.U)
     sgpr_base_dispatch:=io.CTA2csr.bits.CTAdata.dispatch2cu_sgpr_base_dispatch
     vgpr_base_dispatch:=io.CTA2csr.bits.CTAdata.dispatch2cu_vgpr_base_dispatch
     wf_tag_dispatch :=io.CTA2csr.bits.CTAdata.dispatch2cu_wf_tag_dispatch(depth_warp-1,0)// wf_tag_dispatch :=io.CTA2csr.bits.CTAdata.dispatch2cu_wf_tag_dispatch
@@ -380,8 +384,8 @@ class CSRFile extends Module {
 
     threadid:=io.CTA2csr.bits.CTAdata.dispatch2cu_wf_tag_dispatch(depth_warp-1,0)<<depth_thread//threadid:=io.CTA2csr.bits.CTAdata.dispatch2cu_wf_tag_dispatch(depth_thread-1,0)<<depth_thread
   }
-  //todo check function of this signals//fix by rk
-  io.lsu_tid := wf_tag_dispatch * wf_size_dispatch
+  // The private lane slot is fixed when the warp is dispatched.
+  io.lsu_tid := threadid
   io.lsu_pds := pds_baseaddr
   io.lsu_numw := wg_wf_count
   io.lsu_numt := wf_size_dispatch
