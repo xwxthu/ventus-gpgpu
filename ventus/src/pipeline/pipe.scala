@@ -94,7 +94,9 @@ class pipe() extends Module{
   val mul=Module(new vMULv2(num_thread,num_lane))
   val tensorcore=Module(new vTCexe)
   val lsu2wb=Module(new LSU2WB)
-  val wb=Module(new Writeback(6,7))
+  val mma = if (num_thread == 32) Some(Module(new WarpMMA)) else None
+  val wb=Module(new Writeback(6, if (mma.isDefined) 8 else 7))
+  mma.foreach(unit => wb.io.in_v(7) <> unit.io.wb)
 
   val inst_cnt_xv = RegInit(VecInit(0.U(32.W), 0.U(32.W)))
   if(INST_CNT_2){
@@ -309,7 +311,20 @@ class pipe() extends Module{
            p"PC 0x${Hexadecimal(ctrl.pc)}: 0x${Hexadecimal(ctrl.inst)}")
   }
 
-  operand_collector.io.controlV<>ibuffer2issue.io.out_v//ibuffer2issue.io.out.bits
+  // Give internal group reads priority without counting them as dispatches.
+  val vecDispatch = ibuffer2issue.io.out_v
+  val collect = operand_collector.io.controlV
+  mma match {
+    case None => collect <> vecDispatch
+    case Some(unit) =>
+      val start = WarpMMA.selected(vecDispatch.bits)
+      unit.io.dispatch.bits := vecDispatch.bits
+      unit.io.dispatch.valid := vecDispatch.valid && start
+      vecDispatch.ready := Mux(start, unit.io.dispatch.ready, !unit.io.readReq.valid && collect.ready)
+      collect.bits := Mux(unit.io.readReq.valid, unit.io.readReq.bits, vecDispatch.bits)
+      collect.valid := unit.io.readReq.valid || (vecDispatch.valid && !start)
+      unit.io.readReq.ready := collect.ready
+  }
   operand_collector.io.controlX<>ibuffer2issue.io.out_x//ibuffer2issue.io.out.bits
   operand_collector.io.writeVecCtrl<>wb.io.out_v
   operand_collector.io.writeScalarCtrl<>wb.io.out_x
@@ -417,7 +432,17 @@ class pipe() extends Module{
 
   issueV.io.out_MUL<>mul.io.in
   issueX.io.out_MUL.ready := false.B
-  issueV.io.out_TC<>tensorcore.io.in
+  mma match {
+    case None => issueV.io.out_TC <> tensorcore.io.in
+    case Some(unit) =>
+      val tc = issueV.io.out_TC
+      val native = WarpMMA.selected(tc.bits.ctrl)
+      tc.ready := Mux(native, unit.io.operands.ready, tensorcore.io.in.ready)
+      tensorcore.io.in.valid := tc.valid && !native
+      tensorcore.io.in.bits := tc.bits
+      unit.io.operands.valid := tc.valid && native
+      unit.io.operands.bits := tc.bits
+  }
   issueX.io.out_TC.ready := false.B
   issueV.io.out_vFPU<>fpu.io.in
   issueX.io.out_vFPU.ready := false.B

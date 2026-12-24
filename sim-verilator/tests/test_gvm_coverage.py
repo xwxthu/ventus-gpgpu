@@ -35,7 +35,7 @@ class CoverageTests(unittest.TestCase):
                     "-std=c++20", "-UNDEBUG", "-DSPDLOG_COMPILED_LIB", "-DENABLE_GVM=1",
                     f"-I{src}", f"-I{REF}",
                     ROOT / "tests/gvm_coverage_test.cpp", ROOT / "gvm_coverage.cpp",
-                    src / "gvm.cpp", src / "gvm_care_insns.cpp", src / "gvm_global_var.cpp",
+                    src / "gvm.cpp", src / "gvm_dpic.cpp", src / "gvm_care_insns.cpp", src / "gvm_global_var.cpp",
                     "-lspdlog", "-lfmt", "-pthread", "-o", cls.work / backend,
                 ],
                 check=True,
@@ -116,6 +116,20 @@ class CoverageTests(unittest.TestCase):
             self.check_counts(row["by_opcode"]["3"], tracked=18, rgis=15, pics=10, retired=18,
                               passed=5, failed=5, skipped_x0=5, skipped_other=3, pending=0)
             self.check_counts(row["totals"], passed=6, failed=5, unretired=0, unknown=0)
+
+    def test_mma(self):
+        for backend in BACKENDS:
+            for case in ("mma_reverse", "mma_data", "mma_address", "mma_duplicate"):
+                with self.subTest(backend=backend, case=case):
+                    row = self.summary(backend, case)
+                    failed = int(case != "mma_reverse")
+                    self.check_counts(row["by_opcode"]["10"], tracked=1, rgis=1, pics=1,
+                                      retired=1, passed=1-failed, failed=failed, pending=0)
+                    self.check_counts(row, fp_repair_calls=0, vreg_failed_lanes=int(case=="mma_data"),
+                                      vreg_compared_lanes=224 if case in ("mma_address","mma_duplicate") else 256)
+            row = self.summary(backend, "mma_missing", "fatal_mismatch")
+            self.assertIn("incomplete MMA", row["detail"])
+            self.check_counts(row["by_opcode"]["10"], retired=0, pending=1, passed=0, failed=0)
 
     def test_mixed(self):
         for backend in BACKENDS:

@@ -75,6 +75,8 @@ struct VRegWritebackData {
   uint32_t insn;
   uint32_t dispatch_id;
   std::array<bool, 32> wvd_mask; // 向量写回掩码，32个线程
+  uint32_t mma_lanes = 0;
+  bool mma_protocol_error = false;
 };
 extern std::map<std::tuple<uint32_t,uint32_t,uint32_t>, VRegWritebackData> g_vreg_wb_data;
 

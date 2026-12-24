@@ -76,6 +76,8 @@ struct dut_active_warp_t {
   std::unordered_set<uint32_t> pending_single_insn_cmp_dispatch_ids;
   // Allocate store effects only for selected SWs. An endprg can reach dispatch before the LSU fires.
   std::map<uint32_t, gvm_store::request_t> stores;
+  // Multi-register warp instructions allocate storage only while in flight.
+  std::map<uint32_t, std::vector<VRegWritebackData>> mma;
   bool end_dispatched = false; // Stop admitting instructions, keep late completions.
   uint32_t base_dispatch_id; // 本 warp 的首条指令的 dispatch_id
   uint32_t next_retire_dispatch_id; // 下一条应当被 retire 的指令的 id

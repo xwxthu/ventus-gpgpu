@@ -1,5 +1,7 @@
 // Drive the actual GVM ROB, retirement and comparison code with scripted DPI events and REF replies.
 #include "gvm.hpp"
+#include "gvm_dpic.hpp"
+#include "../gvm_mma.hpp"
 #include "ventus_rtlsim.h"
 
 #include <cassert>
@@ -24,7 +26,19 @@ struct Reply {
 static std::deque<Reply> replies;
 static std::vector<gvmref_warp_single_vreg_t> repairs;
 
+static_assert(gvm_mma::matches(0xffff0000, 0x7e000000, false));
+static_assert(!gvm_mma::matches(0xffff8000, 0x7e000000, false));
+static_assert(!gvm_mma::matches(0x7c000000, 0x7e000000, false));
+static_assert(!gvm_mma::matches(0x80000000, 0, true));
+static_assert(!gvm_mma::matches(0x7f800000, 0xff800000, true));
+static_assert(gvm_mma::matches(0x7f800001, 0xffc00000, true));
+
 extern "C" {
+int gvmref_get_last_vregs(uint32_t wg, uint32_t warp, uint32_t base, uint32_t count, uint32_t* words) {
+    assert(wg == 0 && warp == 0 && base == 12 && count == 8);
+    for (unsigned i = 0; i < 256; ++i) words[i] = 0x40000000 + i;
+    return 0;
+}
 int ventus_rtlsim_get_parameter(const char*, uint32_t* value) {
     *value = 1;
     return 0;
@@ -46,6 +60,7 @@ void gvmref_step(uint32_t, uint32_t, gvmref_step_return_info_t* ret) {
     if (reply.insn == 0)
         return; // No target instruction this step.
     ret->insn_executed = 1;
+    ret->pc = next_pc;
     ret->insn = reply.insn;
     ret->insn_result.insn_type = reply.type;
     ret->insn_result.xreg_result = { reply.value, reply.index };
@@ -78,11 +93,35 @@ int main(int argc, char** argv) {
         assert(status == 0);
     };
     g_sgprUsage = g_vgprUsage = 1;
-    g_cta2warp_data.push_back({ 0, 0, 0, 0, 0, 0, 0, 0, 2 });
+    const uint32_t lanes = scenario.starts_with("mma_") ? 32 : 2;
+    g_cta2warp_data.push_back({ 0, 0, 0, 0, 0, 0, 0, 0, lanes });
     g_warp_xreg_init_data.push_back({ 0, 0, { 0 } });
-    g_warp_vreg_init_data.push_back({ 0, 0, { { 0, 0 } } });
+    g_warp_vreg_init_data.push_back({ 0, 0, { std::vector<uint32_t>(lanes) } });
     tick();
-    if (scenario.starts_with("xreg_")) {
+    if (scenario.starts_with("mma_")) {
+        constexpr uint32_t mma = 0x1682360a; // 16x16x16, destination v12..v19
+        dispatch(0, mma);
+        tick();
+        // Reverse order to require matching by architectural register, then
+        // corrupt just one lane or a callback without changing the reference.
+        for (int group = 7; group >= 0; --group) {
+            assert(next_pc == BASE);
+            if (group == 0 && scenario == "mma_missing") break;
+            if (group == 0) replies = {{mma}};
+            for (int lane = 31; lane >= 0; --lane) {
+                const bool probe = group == 3 && lane == 31;
+                const int data = 0x40000000 + 32 * group + lane + (probe && scenario == "mma_data");
+                int reg = 12 + group + (group == 3 && scenario == "mma_address");
+                c_GvmDutVRegWriteback(0, data, true, reg, 0, BASE, mma, 0, true, lane);
+                if (probe && scenario == "mma_duplicate")
+                    c_GvmDutVRegWriteback(0, data, true, reg, 0, BASE, mma, 0, true, lane);
+            }
+            tick();
+        }
+        dispatch(1, END);
+        tick();
+        assert(next_pc == BASE + 4 && repairs.empty());
+    } else if (scenario.starts_with("xreg_")) {
         uint32_t id = 0;
         for (uint32_t opcode : { 0x200bu, 0x300bu }) {
             for (uint32_t dest = 0; dest < 256; ++dest, ++id) {

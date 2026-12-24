@@ -144,5 +144,17 @@ class Scoreboard extends Module{
   // can still write it. ENDPRG is encoded as barrier with simt_stack_op.
   val endprg = io.ibuffer_if_ctrl.barrier && io.ibuffer_if_ctrl.simt_stack_op
   val endPending = endprg && (vectorReg.pending || scalarReg.pending || !io.fence_end)
-  io.delay:=read1|read2|read3|readm|readw|readb|readf|read_op_colV|read_op_colX|endPending
+  // A register group can alias any older vector producer. Serialize this
+  // warp only, from the initial snapshot up to the final accepted writeback.
+  val mmaBusy = RegInit(false.B)
+  val mmaLast = Reg(UInt((regidx_width + regext_width).W))
+  when (io.if_fire && WarpMMA.selected(io.if_ctrl)) {
+    mmaBusy := true.B
+    mmaLast := io.if_ctrl.reg_idxw + WarpMMA.dRegs(io.if_ctrl.inst) - 1.U
+  }
+  when (mmaBusy && io.wb_v_fire && io.wb_v_ctrl.wvd && io.wb_v_ctrl.reg_idxw === mmaLast) {
+    mmaBusy := false.B
+  }
+  val mmaPending = WarpMMA.selected(io.ibuffer_if_ctrl) && vectorReg.pending
+  io.delay:=mmaBusy|mmaPending|read1|read2|read3|readm|readw|readb|readf|read_op_colV|read_op_colX|endPending
 }

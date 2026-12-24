@@ -142,8 +142,17 @@ void c_GvmDutVRegWriteback(int sm_id,
                             int dispatch_id,
                             bool wvd_mask,   
                             int thread_idx) { 
-  // Resolve the dynamic instruction once per lane, not once per field.
   auto& wb = g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}];
+  if ((inst & 0x7f) == 0x0a || wb.mma_lanes) {
+    if (thread_idx < 0 || thread_idx >= 32) {
+      wb.mma_protocol_error = true;
+      return;
+    }
+    const uint32_t bit = 1u << thread_idx;
+    wb.mma_protocol_error |= (wb.mma_lanes & bit) != 0 || !is_vector_wb ||
+      (wb.mma_lanes && (wb.reg_idx != uint32_t(reg_idx) || wb.pc != uint32_t(pc) || wb.insn != uint32_t(inst)));
+    wb.mma_lanes |= bit;
+  }
   wb.sm_id = sm_id;
   wb.rd_data[thread_idx] = rd_data;
   wb.is_vector_wb = is_vector_wb;

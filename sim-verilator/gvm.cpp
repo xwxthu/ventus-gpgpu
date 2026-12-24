@@ -16,6 +16,7 @@
 #include "gvm.hpp"
 #include "../sim-verilator/gvm_compare.hpp"
 #include "../sim-verilator/gvm_store_check.hpp"
+#include "../sim-verilator/gvm_mma.hpp"
 #include "gvm_structs.hpp"
 #include "../sim-verilator/gvm_policy.hpp"
 extern "C" int gvmref_release_warp(uint32_t, uint32_t) __attribute__((weak));
@@ -216,6 +217,12 @@ static std::string mask_to_string(const std::array<bool, 32>& mask, size_t n) {
 }
 
 void gvm_t::finishCoverage(const char* event) noexcept {
+  for (const auto& [key, warp] : dut_active_warps) {
+    for (const auto& [id, writes] : warp.mma) {
+      std::fprintf(stderr, "GVM ERROR[MMA_PENDING]: sm_id=%u hw_warp_id=%u dispatch_id=%u groups=%zu\n",
+                   warp.sm_id, warp.hardware_warp_id, id, writes.size());
+    }
+  }
   if (coverage) coverage->finish(event);
   if (gvm_coverage_t::drainEnabled() && std::strcmp(event, "finish") == 0) {
     for (const auto& [key, warp] : dut_active_warps) {
@@ -326,6 +333,7 @@ void gvm_t::getDutWarpFinish() {
             item.sm_id, item.hardware_warp_id
         );
       } else {
+        if (!warp->mma.empty()) setFatalMismatch("ENDPRG with incomplete MMA writeback group");
         if (gvm_coverage_t::drainEnabled() || !warp->stores.empty()) {
           if (coverage && !warp->end_dispatched && gvm_coverage_t::drainEnabled()) ++coverage->drain_started;
           warp->end_dispatched = true;
@@ -403,7 +411,9 @@ void gvm_t::getDutInsnDispatch() {
     // Preserve the writeback until REF supplies the destination extension.
     // A zero rd field in the dispatched word can also denote x32, x64, ...
     const bool sw = gvm_store::enabled() && gvm_store::is_sw(item.insn);
-    if (sw) {
+    const bool mma = gvm_mma::selected(item.insn);
+    if (mma && !gvmref_get_last_vregs) setFatalMismatch("MMA requires a reference with vector group support");
+    if (sw || mma) {
       d.care = true;
       d.single_insn_cmp.care = true;
     }
@@ -433,7 +443,9 @@ void gvm_t::getDutInsnDispatch() {
           coverage->rob_peak = std::max<uint64_t>(coverage->rob_peak, warp->insns.size());
           coverage->opcode(d.insn).dispatch(d.care, d.single_insn_cmp.care, false, false);
         }
-        if (sw) {
+        if (mma) {
+          warp->mma[d.dispatch_id].reserve(gvm_mma::groups(item.insn));
+        } else if (sw) {
           warp->stores.try_emplace(d.dispatch_id);
           if (coverage) ++coverage->store_selected;
         } else if (d.single_insn_cmp.care) {
@@ -513,6 +525,10 @@ void gvm_t::getDutXRegWbFinish() {
 
 void gvm_t::getDutVRegWbFinish() {
   for (const auto& item : g_vreg_wb_data) {
+    if (gvm_mma::selected(item.second.insn)) {
+      gvm_mma::collect(findWarpByHw(item.second.sm_id, item.second.hardware_warp_id), item.second, *logger);
+      continue;
+    }
     const bool in_barrier = isInsnCareCached(item.second.insn, barrier_insns, barrier_care_cache);
     const bool in_retire = isInsnCareCached(item.second.insn, retire_care_insns, retire_care_cache);
     if (in_barrier || in_retire) {
@@ -975,7 +991,9 @@ void gvm_t::stepRef() {
         }
       }
 
-      if (gvm_store::enabled() && gvm_store::is_sw(cur_insn.insn)) {
+      if (gvm_mma::selected(cur_insn.insn)) {
+        gvm_mma::check(warp_it->second, cur_insn, prefix, gvmref_step_return_info, *logger, coverage.get());
+      } else if (gvm_store::enabled() && gvm_store::is_sw(cur_insn.insn)) {
         checkScalarStore(warp_it->second, cur_insn, gvmref_step_return_info);
       } else if (cur_insn.single_insn_cmp.care) {
         // 若为 single_insn_cmp.care 的指令，则从 spike 返回值中提取指令执行结果
