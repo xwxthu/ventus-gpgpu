@@ -60,7 +60,7 @@ void gvmref_step(uint32_t, uint32_t, gvmref_step_return_info_t* ret) {
     if (reply.insn == 0)
         return; // No target instruction this step.
     ret->insn_executed = 1;
-    ret->pc = next_pc;
+    ret->pc = (reply.insn & 127u) == 10u ? (0xffffffff00000000ull | next_pc) : next_pc;
     ret->insn = reply.insn;
     ret->insn_result.insn_type = reply.type;
     ret->insn_result.xreg_result = { reply.value, reply.index };

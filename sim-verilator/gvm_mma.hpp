@@ -49,7 +49,7 @@ inline void check(dut_active_warp_t& warp, insn_t& entry, uint32_t prefix,
     const unsigned count = groups(entry.insn);
     const uint32_t base = gvm_compare::scalar_destination(prefix, entry.insn);
     std::array<uint32_t, 256> ref{};
-    const bool valid = step.insn_executed && step.pc == entry.pc && step.insn == entry.insn &&
+    const bool valid = step.insn_executed && static_cast<uint32_t>(step.pc) == entry.pc && step.insn == entry.insn &&
         (!entry.extended || gvm_compare::is_register_prefix(prefix)) && warp.num_thread == 32 &&
         gvmref_get_last_vregs && gvmref_get_last_vregs(warp.software_wg_id, warp.software_warp_id,
                                                        base, count, ref.data()) == 0;
