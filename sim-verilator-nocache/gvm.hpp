@@ -67,8 +67,9 @@ private:
   void getDutBarDone();
   void getDutXReg(); // 根据新 warp 的 DPI 快照更新 XReg 条目
   void getDutVReg(); // 根据新 warp 的 DPI 快照更新 VReg 条目
-  void getDutWarpNewSetRefXReg();
-  void getDutWarpNewSetRefVReg();
+  // An empty callback cycle can be skipped unless the preceding step
+  // ended at a barrier and another attempt may be possible without new WB.
+  bool pending_step = true;
   void clearGlobal(); // 清空全局变量
 
   // gvmStep() 相关函数

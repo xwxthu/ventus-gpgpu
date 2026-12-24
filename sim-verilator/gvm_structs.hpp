@@ -72,8 +72,6 @@ struct dut_active_warp_t {
   uint32_t vreg_base;
   uint32_t vreg_usage;
   uint32_t wg_slot_id_in_warp_sche;
-  std::vector<uint32_t> curr_xreg; // xreg
-  std::vector<std::vector<uint32_t>> curr_vreg; // vreg
   std::map<uint32_t, insn_t> insns; // dispatch_id -> insn
   std::unordered_set<uint32_t> pending_single_insn_cmp_dispatch_ids;
   // Allocate store effects only for selected SWs. An endprg can reach dispatch before the LSU fires.

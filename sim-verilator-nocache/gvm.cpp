@@ -17,6 +17,8 @@
 #include "../sim-verilator/gvm_compare.hpp"
 #include "../sim-verilator/gvm_store_check.hpp"
 #include "gvm_structs.hpp"
+#include "../sim-verilator/gvm_policy.hpp"
+extern "C" int gvmref_release_warp(uint32_t, uint32_t) __attribute__((weak));
 #include "ventus_rtlsim.h"
 #include <bitset>
 #include <array>
@@ -237,6 +239,13 @@ void gvm_t::getDut() {
   if (gvm_store::enabled() && !gvmref_get_last_store) {
     setFatalMismatch("VENTUS_GVM_STORE=1 requires a Spike library with gvmref_get_last_store");
   }
+  if (!pending_step && g_cta2warp_data.empty() && g_insn_dispatch_data.empty()
+      && g_scalar_store_data.empty() && g_xreg_wb_data.empty() && g_vreg_wb_data.empty()
+      && g_bar_done_data.empty() && g_warp_xreg_init_data.empty() && g_warp_vreg_init_data.empty()) {
+    if (coverage) ++coverage->idle_skipped;
+    return;
+  }
+  pending_step = true;
   getDutWarpNew(); // 添加新 warp 条目
   getDutWarpFinish(); // 删除已完成 warp 条目
   getDutInsnDispatch(); // 添加新指令条目，其中不关心的指令直接置为 single_insn_cmp.cmp_pass = 1
@@ -245,8 +254,6 @@ void gvm_t::getDut() {
   // 仅在新warp分配时，读取并同步标量/向量寄存器堆到REF
   getDutXReg();
   getDutVReg();
-  getDutWarpNewSetRefXReg();
-  getDutWarpNewSetRefVReg();
   clearGlobal(); // 清空全局变量
 }
 
@@ -363,6 +370,14 @@ void gvm_t::releaseWarp(dut_active_warp_t* warp) {
       bin.discarded_pending += insn.single_insn_cmp.care && insn.single_insn_cmp.cmp_pass == 0;
     }
   }
+  if (gvmref_release_warp && gvm_coverage_t::drainEnabled()) {
+    const int status = gvmref_release_warp(warp->software_wg_id, warp->software_warp_id);
+    if (status < 0) setFatalMismatch("invalid REF workgroup release");
+    if (status > 0) {
+      workgroup_runtime_bindings.erase(warp->software_wg_id);
+      if (coverage) ++coverage->ref_released;
+    }
+  }
   dut_active_warps.erase({ warp->software_wg_id, warp->software_warp_id });
 }
 
@@ -376,6 +391,15 @@ void gvm_t::getDutInsnDispatch() {
     d.done = 0;
     d.retired = 0;
     d.single_insn_cmp.care = isInsnCareCached(item.insn, single_insn_cmp_care_insns, single_cmp_care_cache);
+    const auto& policy = gvm_policy::config();
+    if (d.single_insn_cmp.care && gvm_policy::integer(item.insn)) {
+      d.care = policy.gate(item.insn);
+      d.single_insn_cmp.care = policy.select(item.insn, item.dispatch_id);
+      if (coverage) {
+        ++coverage->int_eligible;
+        coverage->int_selected += d.single_insn_cmp.care;
+      }
+    }
     // Preserve the writeback until REF supplies the destination extension.
     // A zero rd field in the dispatched word can also denote x32, x64, ...
     const bool sw = gvm_store::enabled() && gvm_store::is_sw(item.insn);
@@ -397,7 +421,7 @@ void gvm_t::getDutInsnDispatch() {
         if (coverage) ++coverage->duplicate_dispatch;
         setFatalMismatch("dispatch ID reused before older vector callback");
       }
-      if (warp->insns.find(d.dispatch_id) != warp->insns.end()) {
+      if (!warp->insns.emplace(d.dispatch_id, d).second) {
         if (coverage) ++coverage->duplicate_dispatch;
         logger->error(
             "GVM INTERNAL error: duplicate dispatch_id {} in warp sm_id {}, hardware_warp_id {}",
@@ -405,8 +429,8 @@ void gvm_t::getDutInsnDispatch() {
         );
         assert((finishCoverage("internal_assert"), false));
       } else {
-        warp->insns[d.dispatch_id] = d;
         if (coverage) {
+          coverage->rob_peak = std::max<uint64_t>(coverage->rob_peak, warp->insns.size());
           coverage->opcode(d.insn).dispatch(d.care, d.single_insn_cmp.care, false, false);
         }
         if (sw) {
@@ -520,13 +544,17 @@ void gvm_t::getDutVRegWbFinish() {
       auto insn_it = warp->insns.find(item.second.dispatch_id);
       if (insn_it != warp->insns.end() && (insn_it->second.single_insn_cmp.dut_done != 1)) {
         if (unexpectedStoreCompletion(*warp, insn_it->second, "VREG")) continue;
-        if (insn_it->second.pc != item.second.pc || insn_it->second.insn != item.second.insn || insn_it->second.care) {
+        if (insn_it->second.pc != item.second.pc || insn_it->second.insn != item.second.insn ||
+            insn_it->second.care != gvm_policy::config().gate(item.second.insn)) {
           logger->error(
               "GVM ERROR[VREG_WB_META]: vreg wb metadata mismatch sm_id={}, hw_warp_id={}, dispatch_id={}, dut_pc=0x{:08x}, dut_insn=0x{:08x}, wb_pc=0x{:08x}, wb_insn=0x{:08x}",
               item.second.sm_id, item.second.hardware_warp_id, item.second.dispatch_id, insn_it->second.pc,
               insn_it->second.insn, item.second.pc, item.second.insn
           );
         }
+        // Gating and checking are independent. Even an unsampled instruction
+        // must unblock a gate at its actual physical writeback.
+        if (insn_it->second.care) insn_it->second.done = true;
         // 维护 single insn cmp 相关变量
         if (insn_it->second.single_insn_cmp.care == true) {
           insn_it->second.single_insn_cmp.dut_done = 1;
@@ -629,7 +657,6 @@ void gvm_t::getDutXReg() {
       );
       continue;
     }
-    warp.curr_xreg.resize(warp.xreg_usage);
     if (snapshot->xreg_data.size() < warp.xreg_usage) {
       logger->error(
           "GVM INTERNAL error: xreg snapshot too small for warp sw_wg={}, sw_warp={}, snapshot_size={}, xreg_usage={}",
@@ -638,10 +665,10 @@ void gvm_t::getDutXReg() {
       assert((finishCoverage("internal_assert"), false));
       continue;
     }
-    for (uint32_t i = 0; i < warp.xreg_usage; ++i) {
-      warp.curr_xreg[i] = snapshot->xreg_data[i];
-    }
-    warp.curr_xreg[0] = 0; // 强制 x0 为 0，认为 DUT 已经正确地对 x0 做了特殊处理
+    gvmref_warp_xreg_t data;
+    data.xreg.assign(snapshot->xreg_data.begin(), snapshot->xreg_data.begin() + warp.xreg_usage);
+    if (!data.xreg.empty()) data.xreg[0] = 0;
+    gvmref_set_warp_xreg(item.software_wg_id, item.software_warp_id, warp.xreg_usage, std::move(data));
   }
 }
 
@@ -659,8 +686,8 @@ void gvm_t::getDutVReg() {
       continue;
     }
     auto& warp = warp_it->second;
-    const WarpVRegInitData* snapshot = nullptr;
-    for (const auto& vreg_item : g_warp_vreg_init_data) {
+    WarpVRegInitData* snapshot = nullptr;
+    for (auto& vreg_item : g_warp_vreg_init_data) {
       if (vreg_item.sm_id == warp.sm_id && vreg_item.hardware_warp_id == warp.hardware_warp_id) {
         snapshot = &vreg_item;
         break;
@@ -673,7 +700,6 @@ void gvm_t::getDutVReg() {
       );
       continue;
     }
-    warp.curr_vreg.resize(warp.vreg_usage);
     if (snapshot->vreg_data.size() < warp.vreg_usage) {
       logger->error(
           "GVM INTERNAL error: vreg snapshot too small for warp sw_wg={}, sw_warp={}, snapshot_size={}, vreg_usage={}",
@@ -682,58 +708,10 @@ void gvm_t::getDutVReg() {
       assert((finishCoverage("internal_assert"), false));
       continue;
     }
-    for (uint32_t i = 0; i < warp.vreg_usage; ++i) {
-      warp.curr_vreg[i] = snapshot->vreg_data[i];
-    }
-  }
-}
-
-void gvm_t::getDutWarpNewSetRefXReg() {
-  // 这个函数是为了解决以下问题：
-  // REF 对每一个 warp 的标量寄存器都是零初始化的；
-  // 但 RTL DUT 的 CTA 调度器在向 SM 分派新 warp 时，只会在寄存器堆中分配一块空间，但不会零初始化；
-  // 导致大量寄存器不匹配。
-  // 因此这里在 DUT 的 CTA 调度器向 SM 分派新 warp 时，将 DUT 的该 warp 的寄存器数据同步到 REF 的对应 warp。
-  for (const auto& item : g_cta2warp_data) {
-    auto warp_it = dut_active_warps.find({ item.software_wg_id, item.software_warp_id });
-    if (warp_it == dut_active_warps.end()) {
-      logger->error(
-          "GVM INTERNAL error: cannot find new warp for xreg sync, software_wg_id={}, software_warp_id={}",
-          item.software_wg_id, item.software_warp_id
-      );
-      assert((finishCoverage("internal_assert"), false));
-      continue;
-    }
-    auto &warp = warp_it->second;
-
-    gvmref_warp_xreg_t xreg_data;
-    xreg_data.xreg.resize(warp.xreg_usage);
-    for (uint32_t i = 0; i < warp.xreg_usage; ++i) {
-      xreg_data.xreg[i] = warp.curr_xreg[i];
-    }
-    gvmref_set_warp_xreg(item.software_wg_id, item.software_warp_id, warp.xreg_usage, xreg_data);
-  }
-}
-
-void gvm_t::getDutWarpNewSetRefVReg() {
-  for (const auto& item : g_cta2warp_data) {
-    auto warp_it = dut_active_warps.find({ item.software_wg_id, item.software_warp_id });
-    if (warp_it == dut_active_warps.end()) {
-      logger->error(
-          "GVM INTERNAL error: cannot find new warp for vreg sync, software_wg_id={}, software_warp_id={}",
-          item.software_wg_id, item.software_warp_id
-      );
-      assert((finishCoverage("internal_assert"), false));
-      continue;
-    }
-    auto &warp = warp_it->second;
-
-    gvmref_warp_vreg_t vreg_data;
-    vreg_data.vreg.resize(warp.vreg_usage);
-    for (uint32_t i = 0; i < warp.vreg_usage; ++i) {
-      vreg_data.vreg[i] = warp.curr_vreg[i];
-    }
-    gvmref_set_warp_vreg(item.software_wg_id, item.software_warp_id, warp.vreg_usage, vreg_data);
+    // Initial registers are consumed once. Move the probe buffer directly
+    // into the synchronous REF call instead of keeping a copy in the ROB.
+    gvmref_warp_vreg_t data{std::move(snapshot->vreg_data)};
+    gvmref_set_warp_vreg(item.software_wg_id, item.software_warp_id, warp.vreg_usage, data);
   }
 }
 
@@ -758,6 +736,8 @@ int gvm_t::gvmStep() {
   if (fatal_mismatch) {
     return -1;
   }
+  if (!pending_step) return 0;
+  pending_step = false;
   checkRetire(); // 判断是否有 retire 指令，并将相关信息写入 retire_info
   stepRef(); // 根据 retire_info 步进 REF，每次步进前确认 PC，维护 ref_done 与 ref_result
   if (fatal_mismatch) {
@@ -814,6 +794,16 @@ void gvm_t::checkRetire() {
     // suffix eligible. Its pending vector results still require real WB.
     if (warp.second.end_dispatched && it == warp.second.insns.end() && gvm_coverage_t::drainEnabled())
       final_cnt += temp_retire_cnt;
+    else if (gvm_policy::config().rgis == gvm_policy::Config::Early && !barriered && temp_retire_cnt) {
+      // Advance over an uninterrupted prefix of arithmetic operations only.
+      // A subsequent completed gate still vetoes this entire batch below.
+      auto next = insn_it_begin;
+      std::advance(next, final_cnt);
+      for (uint32_t j = 0; j < temp_retire_cnt; ++j, ++next) {
+        if (!gvm_policy::integer(next->second.insn) || next->second.extended) break;
+        ++final_cnt;
+      }
+    }
     // Only skip a blocking instruction or a barrier. An exhausted prefix is already at end().
     if (it != warp.second.insns.end()) {
       ++it;
@@ -846,6 +836,8 @@ void gvm_t::checkRetire() {
     r.barrier_retry = false;
     retire_info.warp_retire_cnt.push_back(r);
 
+    if (barriered) pending_step = true;
+    if (!gvm_policy::config().retire_log) continue;
     logger->debug("GVM retire message from gvm_t::checkRetire()");
 
     // 打印 retire log（遍历最终 retire 的那一段）
@@ -853,11 +845,11 @@ void gvm_t::checkRetire() {
     for (uint32_t i = 0; i < final_cnt && print_it != warp.second.insns.end(); ++i, ++print_it) {
       char insn_name[64];
       disasm(print_it->second.insn, insn_name);
-      logger->debug(fmt::format(
+      logger->debug(
         "GVM retire: sm_id: {}, hardware_warp_id: {}, software_wg_id: {}, software_warp_id: {}, dispatch_id: {}, pc: 0x{:08x}, insn: 0x{:08x} {}",
         warp.second.sm_id, warp.second.hardware_warp_id, warp.second.software_wg_id,
         warp.second.software_warp_id, print_it->second.dispatch_id, print_it->second.pc, print_it->second.insn, insn_name
-      ));
+      );
     }
   }
 }

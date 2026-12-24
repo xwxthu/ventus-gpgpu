@@ -61,6 +61,11 @@ struct gvm_coverage_t {
         return enabled;
     }
 
+    uint64_t idle_skipped = 0;
+    uint64_t ref_released = 0;
+    uint64_t int_eligible = 0;
+    uint64_t int_selected = 0;
+    uint64_t rob_peak = 0;
     uint64_t coordinate_csrs = 0;
     uint64_t coordinate_padding = 0;
     uint64_t coordinate_mask_errors = 0;

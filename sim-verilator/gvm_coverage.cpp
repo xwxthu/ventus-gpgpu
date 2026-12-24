@@ -1,5 +1,6 @@
 #include "gvm_coverage.hpp"
 #include "gvm_store.hpp"
+#include "gvm_policy.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -84,6 +85,14 @@ void gvm_coverage_t::finish(const char* event, const char* detail) noexcept {
             { "event", event },
             { "dispatch_events", totals.at("tracked").get<uint64_t>() + endprg + no_warp + duplicate_dispatch },
             { "endprg", endprg },
+            { "rgis_policy", gvm_policy::config().rgis },
+            { "pics_policy", gvm_policy::config().pics },
+            { "retire_log", gvm_policy::config().retire_log },
+            { "idle_skipped", idle_skipped },
+            { "ref_released", ref_released },
+            { "int_eligible", int_eligible },
+            { "int_selected", int_selected },
+            { "rob_peak_per_warp", rob_peak },
             { "coordinate_csrs", coordinate_csrs },
             { "coordinate_padding", coordinate_padding },
             { "coordinate_mask_errors", coordinate_mask_errors },

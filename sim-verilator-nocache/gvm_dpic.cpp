@@ -142,15 +142,17 @@ void c_GvmDutVRegWriteback(int sm_id,
                             int dispatch_id,
                             bool wvd_mask,   
                             int thread_idx) { 
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].sm_id = sm_id;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].rd_data[thread_idx] = rd_data;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].is_vector_wb = is_vector_wb;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].reg_idx = reg_idx;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].hardware_warp_id = hardware_warp_id;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].pc = pc;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].insn = inst;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].dispatch_id = dispatch_id;
-  g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}].wvd_mask[thread_idx] = wvd_mask;
+  // Resolve the dynamic instruction once per lane, not once per field.
+  auto& wb = g_vreg_wb_data[{sm_id, hardware_warp_id, dispatch_id}];
+  wb.sm_id = sm_id;
+  wb.rd_data[thread_idx] = rd_data;
+  wb.is_vector_wb = is_vector_wb;
+  wb.reg_idx = reg_idx;
+  wb.hardware_warp_id = hardware_warp_id;
+  wb.pc = pc;
+  wb.insn = inst;
+  wb.dispatch_id = dispatch_id;
+  wb.wvd_mask[thread_idx] = wvd_mask;
 }
 
 // Barrier done
